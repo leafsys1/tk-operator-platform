@@ -2,7 +2,7 @@
 # =============================================================================
 # 步骤 1/3 —— 部署算子开发平台后端
 #
-# 在 172.16.111.102（TARGET_HOST）上以 RUN_USER 执行：
+# 在 192.0.2.102（TARGET_HOST）上以 RUN_USER 执行：
 #     bash deploy/setup-operator.sh
 #
 # 做的事：
@@ -132,7 +132,7 @@ fi
 
 # ---------- 8. systemd ----------
 info "安装并启动 systemd 单元"
-sed -e "s#/data/lfx/op-agent-console-20261101#${OPERATOR_ROOT}#g" \
+sed -e "s#/srv/toolchain/op-agent-console-20261101#${OPERATOR_ROOT}#g" \
     -e "s#--port 18078#--port ${OPERATOR_PORT}#g" \
     "$REPO_DIR/operator/deploy/tk-operator-preview.service" > /tmp/tk-operator.service \
   || die "渲染单元失败"

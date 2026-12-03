@@ -92,7 +92,7 @@ def ensure_host(db) -> Host:
         kind="baremetal",
         address="bms-fae",
         ssh_alias="tk36",
-        cred_ref="~/work/pem/KeyPair-fae2027.pem",
+        cred_ref="~/work/pem/compute-key.pem",
         note="8×910B1 裸金属；执行委托目标（rsync + ssh docker run）",
     )
     db.add(row)

@@ -57,3 +57,9 @@ platform.pid
 # ---- 验证过程的截图与大日志 ----
 tools/*.png
 *.log
+
+# Docker 实例配置与运行数据
+/compose.env
+/state/
+/legacy-data/
+/*.tar.gz

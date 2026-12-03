@@ -12,14 +12,14 @@ class Settings(BaseSettings):
     db_url: str = "sqlite:///./opx.db"
 
     # 访问裸金属：SSH 别名 + 私钥（凭据只存引用，页面不明文回显）
-    ssh_key: str = str(Path.home() / "work/pem/KeyPair-fae2027.pem")
+    ssh_key: str = str(Path.home() / "work/pem/compute-key.pem")
     # 页面「选择私钥文件」上传后的落点（目录 0700 / 文件 0600）；host.cred_ref 指向这里
     ssh_key_dir: str = str(Path.home() / ".local/share/op-agent/keys")
     ssh_opts: str = "-o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new"
     ssh_timeout: int = 25
 
     # 每 run 一个远端目录的根（上机测试用，见 scripts/nm_test.sh）
-    remote_run_root: str = "/data/lfx/op-agent/runs"
+    remote_run_root: str = "/srv/toolchain/op-agent/runs"
 
     app_name: str = "op-agent console"
     # 仓库根（backend/app/config.py → 上溯三层）

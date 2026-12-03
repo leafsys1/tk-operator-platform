@@ -248,7 +248,7 @@ export default function ActionPlanPanel({
       `- 门禁：verdict=${verdict}，fail_codes=${fails.length ? fails.join(",") : "无"}，warn_codes=${warns.length ? warns.join(",") : "无"}`,
       `- 门禁接口：http://127.0.0.1:8077/api/runs/${run.id}/gate`,
       `- 报告：${report}`,
-      `- 产物/日志：执行机 run 目录 ${run.remote_workdir ?? "—"}（远端 /data/lfx/op-agent/runs/；本机 runs/ 未必有这次 run）`,
+      `- 产物/日志：执行机 run 目录 ${run.remote_workdir ?? "—"}（远端 /srv/toolchain/op-agent/runs/；本机 runs/ 未必有这次 run）`,
     ];
     if (logTail) {
       lines.push("", "作业日志尾部：", "```", logTail.slice(-3000), "```");
@@ -404,8 +404,7 @@ export default function ActionPlanPanel({
                 <a
                   className="btn btn-primary btn-sm"
                   href={api.downloadDeliveryUrl(delivery.run_id)}
-                  target="_blank"
-                  rel="noreferrer"
+                  download
                 >
                   下载交付包
                 </a>

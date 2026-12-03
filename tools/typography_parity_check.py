@@ -1,7 +1,7 @@
 from playwright.sync_api import sync_playwright
 
-BASE = 'http://172.16.111.102:18080'
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+BASE = 'http://192.0.2.102:18080'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
 SAMPLE = '''() => {
   const sizes = {}; const labels = {};
   const els = [...document.querySelectorAll('body *')].filter(e => {
@@ -20,7 +20,7 @@ SAMPLE = '''() => {
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     context = browser.new_context(viewport={'width': 1440, 'height': 960}, bypass_csp=True)
     page = context.new_page()
     errors, bad = [], []
@@ -46,7 +46,7 @@ with sync_playwright() as p:
               avatar: [ca.width, ca.height, ca.borderRadius, ca.backgroundImage.slice(0, 60)],
               nameSize: getComputedStyle(name).fontSize, nameWeight: getComputedStyle(name).fontWeight};
     }'''))
-    page.screenshot(path='/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench/27-model-final.png', full_page=False)
+    page.screenshot(path='/home/operator/.hermes/workspace/tk-unified-workbench/27-model-final.png', full_page=False)
 
     page.locator('#tab-operator').click()
     operator = page.frame_locator('#panel-operator')
@@ -54,7 +54,7 @@ with sync_playwright() as p:
     operator_report = operator.locator('body').evaluate(SAMPLE)
     print('OPERATOR total', operator_report['total'], 'sizes', operator_report['sizes'])
     print('OPERATOR family', operator_report['family'])
-    page.screenshot(path='/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench/28-operator-final.png', full_page=False)
+    page.screenshot(path='/home/operator/.hermes/workspace/tk-unified-workbench/28-operator-final.png', full_page=False)
 
     assert model_report['family'] == operator_report['family']
     model_main = model_report['sizes'].get('15px', 0) / model_report['total']

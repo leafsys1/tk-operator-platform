@@ -2,7 +2,7 @@
 # =============================================================================
 # 步骤 3/3 —— 部署统一外壳（网关 + 双 iframe 页）
 #
-# 在 172.16.111.102（TARGET_HOST）上以 RUN_USER 执行：
+# 在 192.0.2.102（TARGET_HOST）上以 RUN_USER 执行：
 #     bash deploy/setup-shell.sh
 #
 # 外壳做四件事，全部不侵入业务源码：
@@ -67,7 +67,7 @@ fi
 
 # ---------- 4. systemd ----------
 info "安装并启动 systemd 单元"
-sed -e "s#/data/lfx/op-agent-console-20261101/preview-gateway#${SHELL_ROOT}#g" \
+sed -e "s#/srv/toolchain/op-agent-console-20261101/preview-gateway#${SHELL_ROOT}#g" \
     -e "s#^User=hzzg#User=${RUN_USER}#" \
     -e "s#^Group=hzzg#Group=${RUN_USER}#" \
     -e "s#WORKBENCH_PORT=18080#WORKBENCH_PORT=${GATEWAY_PORT}#" \

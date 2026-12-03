@@ -1,11 +1,11 @@
 from playwright.sync_api import sync_playwright
 
-BASE = 'http://172.16.111.102:18080'
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+BASE = 'http://192.0.2.102:18080'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     page = browser.new_page(viewport={'width': 1440, 'height': 960})
     errors, bad = [], []
     page.on('pageerror', lambda e: errors.append('shell:'+str(e)))
@@ -21,7 +21,7 @@ with sync_playwright() as p:
     model.get_by_role('heading', name='模型迁移工作台', exact=True).wait_for(state='visible', timeout=15000)
     print('model', model.locator('body').evaluate('(e)=>{const s=x=>x?getComputedStyle(x).fontSize:null;return {font:getComputedStyle(e).fontFamily,size:getComputedStyle(e).fontSize,h1:s(e.querySelector("h1")),h2:s(e.querySelector("h2")),p:s(e.querySelector("p")),button:s(e.querySelector("button")),brand:getComputedStyle(document.documentElement).getPropertyValue("--brand").trim(),sidebar:Math.round(document.querySelector(".sidebar").getBoundingClientRect().width)}}'))
     print('company_logo',page.locator('.company-logo').evaluate('(e)=>({width:e.naturalWidth,height:e.naturalHeight})'))
-    page.screenshot(path='/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench/25-unified-model.png', full_page=True)
+    page.screenshot(path='/home/operator/.hermes/workspace/tk-unified-workbench/25-unified-model.png', full_page=True)
     page.locator('#tab-operator').click()
     operator = page.frame_locator('#panel-operator')
     operator.get_by_role('heading', name='任务', exact=True).wait_for(state='visible', timeout=20000)
@@ -29,7 +29,7 @@ with sync_playwright() as p:
     operator.get_by_role('button', name='阶段看板').click()
     operator.get_by_role('heading', name='阶段看板', exact=True).wait_for(state='visible', timeout=10000)
     print('operator_function_nav=PASS')
-    page.screenshot(path='/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench/26-unified-operator.png', full_page=True)
+    page.screenshot(path='/home/operator/.hermes/workspace/tk-unified-workbench/26-unified-operator.png', full_page=True)
     page.locator('#tab-model').click()
     assert page.locator('#tab-model').get_attribute('aria-selected') == 'true'
     model.get_by_role('link', name='迁移任务').click()

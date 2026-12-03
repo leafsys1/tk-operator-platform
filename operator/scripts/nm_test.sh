@@ -33,8 +33,8 @@ CONF="${OPX_CONF:-$ROOT_DIR/ops/nm.conf}"
 
 OPX_SSH=${OPX_SSH:-tk36}
 OPX_SSH_PORT=${OPX_SSH_PORT:-}
-OPX_SSH_KEY=${OPX_SSH_KEY:-$HOME/work/pem/KeyPair-fae2027.pem}
-OPX_REMOTE_ROOT=${OPX_REMOTE_ROOT:-${OPX_REMOTE_RUN_ROOT:-/data/lfx/op-agent/runs}}
+OPX_SSH_KEY=${OPX_SSH_KEY:-$HOME/work/pem/compute-key.pem}
+OPX_REMOTE_ROOT=${OPX_REMOTE_ROOT:-${OPX_REMOTE_RUN_ROOT:-/srv/toolchain/op-agent/runs}}
 OPX_LOCK_ROOT=${OPX_LOCK_ROOT:-$OPX_REMOTE_ROOT/.locks}
 OPX_WORKSPACE=${OPX_WORKSPACE:-$ROOT_DIR}
 # 四动作脚本按 OPX_OP 找 ops/<op> 与 cases/<op>；空 = 脚本自己的默认（elementwise_add）

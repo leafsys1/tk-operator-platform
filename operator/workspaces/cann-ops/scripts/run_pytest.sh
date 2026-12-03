@@ -5,7 +5,7 @@
 #   - 自动带上 py 依赖（/opt/opx-pydeps），避免镜像内 pytest 缺 py 时收集失败；
 #   - 缺 build 产物时先在容器内 build.sh；
 #   - 固定任务镜像、设备、CANN 挂载和 seccomp 参数；
-#   - 日志/JUnit 落到 /data/lfx/op-agent-console-20261101/pytest-runs/<timestamp>-<op>/。
+#   - 日志/JUnit 落到 /srv/toolchain/op-agent-console-20261101/pytest-runs/<timestamp>-<op>/。
 #
 # 用法：
 #   scripts/run_pytest.sh --op bid_elementwise_sub_review_01 --device 4
@@ -28,9 +28,9 @@ done
 [ -f "$ROOT/tests/test_${OP}.py" ] || { echo "缺测试脚本：tests/test_${OP}.py" >&2; exit 2; }
 [ -f "$ROOT/examples/${OP}_demo.py" ] || { echo "缺独立示例：examples/${OP}_demo.py" >&2; exit 2; }
 
-OUT="/data/lfx/op-agent-console-20261101/pytest-runs/$(date +%Y%m%d-%H%M%S)-${OP}"
-PYDEPS="/data/lfx/op-agent-console-20261101/pydeps"
-SECCOMP="/data/lfx/op-agent-console-20261101/config/docker-18.09-default.json"
+OUT="/srv/toolchain/op-agent-console-20261101/pytest-runs/$(date +%Y%m%d-%H%M%S)-${OP}"
+PYDEPS="/srv/toolchain/op-agent-console-20261101/pydeps"
+SECCOMP="/srv/toolchain/op-agent-console-20261101/config/docker-18.09-default.json"
 mkdir -p "$OUT"
 if [ ! -d "$PYDEPS/py" ]; then
   echo "[run_pytest] pydeps 缺 py，尝试安装 py==1.11.0"

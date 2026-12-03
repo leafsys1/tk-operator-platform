@@ -69,7 +69,7 @@
 
 根因**不在本系统**：算力机 root 的 `HTTPS_PROXY=http://127.0.0.1:17891` 那条 sshd 隧道已死
 （`curl -x http://127.0.0.1:17891 http://example.com` 5 秒 0 字节超时，直连
-`https://61.241.77.58/` 也拿不到响应）。对照证据：同日 07:20 同模型同路径
+`https://198.51.100.58/` 也拿不到响应）。对照证据：同日 07:20 同模型同路径
 `权重镜像：OK 759 MB` + `交付包已生成（10 个文件）` 成功过。
 
 → 属于**外部基础设施故障**，不是迁移引入。修法与影响见 `docs/04-known-issues.md` 第 2 条。
@@ -122,6 +122,6 @@ bash tools/npu_device_discriminator.sh          # 负例必须失败
 bash tools/npu_device_positive.sh               # 正例必须成功
 ```
 
-> `tools/*.py` 里的 `BASE = 'http://172.16.111.102:18080'` 与
-> `--host-resolver-rules=MAP 172.16.111.102 127.0.0.1` 是配合 SSH 隧道用的，
+> `tools/*.py` 里的 `BASE = 'http://192.0.2.102:18080'` 与
+> `--host-resolver-rules=MAP 192.0.2.102 127.0.0.1` 是配合 SSH 隧道用的，
 > 换环境要改这两处（没有做成配置，因为只在验证时用）。

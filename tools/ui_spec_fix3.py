@@ -3,9 +3,9 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
-BASE = 'http://172.16.111.102:18080'
-OUT = '/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+BASE = 'http://192.0.2.102:18080'
+OUT = '/home/operator/.hermes/workspace/tk-unified-workbench'
 MSG = ('冒烟实测失败：最小用例 sub_bnd_002 n=0 返回 rc=1。现有算子二进制是旧口径实现'
        '（n_min=1、不支持广播、空张量按拒绝处理、拒绝码 REJECT_*），与我上一轮 v1.0 规格冲突。'
        '请以现有实现为准修正：规格改 v2（n_min=1、不支持广播、空张量/非法参数返回拒绝码），'
@@ -15,7 +15,7 @@ MSG = ('冒烟实测失败：最小用例 sub_bnd_002 n=0 返回 rc=1。现有�
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     page = b.new_page(viewport={'width': 1600, 'height': 1000})
     errs = []
     page.on('pageerror', lambda e: errs.append(str(e)))

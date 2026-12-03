@@ -82,9 +82,19 @@ EVIDENCE_SCOPE = "operator-v1"
 def _snapshot(ws: Path | None, task: Task) -> str | None:
     if ws is None or not task.op_name:
         return None
+    # Stage-board identity is operator-scoped.  A task whose operator directory
+    # has not been generated yet has no executable code identity; falling back
+    # to a full-workspace hash here is both semantically wrong and very costly
+    # for draft/demo tasks (the workspace can contain tens of thousands of
+    # unrelated files).
+    name = str(task.op_name).strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        return None
+    if not (Path(ws) / "ops" / name).is_dir():
+        return None
     try:
         from . import exec_actions  # 延迟导入：避免 services 层互相循环
-        return exec_actions.operator_snapshot(ws, task.op_name).sha256 or None
+        return exec_actions.operator_snapshot(ws, name).sha256 or None
     except Exception:  # noqa: BLE001 —— 快照失败只影响证据判定，不该让页面 500
         return None
 

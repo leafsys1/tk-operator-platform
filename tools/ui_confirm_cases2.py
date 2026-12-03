@@ -4,9 +4,9 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
-BASE = 'http://172.16.111.102:18080'
-OUT = '/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+BASE = 'http://192.0.2.102:18080'
+OUT = '/home/operator/.hermes/workspace/tk-unified-workbench'
 MSG = ('请按当前任务已定版的规格，整组确认精度用例与性能用例（用例来源 cases/bid_elementwise_sub_20261101/'
        'cases.json 与 benchmark.json，判据 ops-precision-standard@1；正确性口径 torch CPU 一一对应）。'
        '确认成功后回复“用例组已确认”。不要改代码、不要编译、不要触发真机动作。')
@@ -14,7 +14,7 @@ MSG = ('请按当前任务已定版的规格，整组确认精度用例与性能
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     page = b.new_page(viewport={'width': 1600, 'height': 1000})
     errs = []
     page.on('pageerror', lambda e: errs.append(str(e)))

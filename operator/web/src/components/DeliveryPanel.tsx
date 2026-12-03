@@ -270,9 +270,8 @@ export default function DeliveryPanel({
             <span className="chip chip-ok">已生成交付包 {created.version}</span>
             <a
               className="btn btn-sm btn-primary"
-              href={created.download_url ?? api.downloadDeliveryUrl(created.run_id)}
-              target="_blank"
-              rel="noreferrer"
+              href={api.downloadDeliveryUrl(created.run_id)}
+              download
             >
               下载交付包
             </a>
@@ -340,7 +339,7 @@ export default function DeliveryPanel({
                   <td className="mono">{size(r.size_bytes)}</td>
                   <td className="mono text-[10px]" style={{ color: "var(--fg-mute)" }}>{(r.sha256 ?? "—").slice(0, 12)}</td>
                   <td>
-                    <a className="btn btn-sm" href={r.download_url ?? api.downloadDeliveryUrl(r.run_id)} target="_blank" rel="noreferrer">
+                    <a className="btn btn-sm" href={api.downloadDeliveryUrl(r.run_id)} download>
                       下载
                     </a>
                   </td>

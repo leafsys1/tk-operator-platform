@@ -3,7 +3,7 @@
 > 对应代码：`model-platform/agent_bridge.py`（协议与循环）、`app.py` 的
 > `decide_route / AgentSandbox / run_agent`（判定与工具实现）、
 > `compute-side/agent_exec.sh`（容器内执行）。
-> 本文所有数字均来自 2026-11-04 在算力机 61.241.77.3（910B）上的真机实测。
+> 本文所有数字均来自 2026-11-04 在算力机 198.51.100.3（910B）上的真机实测。
 
 ## 1. 要解决的问题
 
@@ -140,7 +140,7 @@ else:
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
 | `MODEL_AGENT_ENABLED` | `1` | 置 0 则完全不走 agent（失败即失败） |
-| `MODEL_AGENT_BASE_URL` | `https://tokens.tiankuan.com/v1` | OpenAI 兼容网关 |
+| `MODEL_AGENT_BASE_URL` | `https://gateway.example.com/v1` | OpenAI 兼容网关 |
 | `MODEL_AGENT_MODEL` | `deepseek-v4.1-flash-1017` | 与算子平台同一个模型 |
 | `MODEL_AGENT_KEY_FILE` | `<_platform>/agent.key` | 600 权限；缺省回落到算子平台的 secrets |
 | `MODEL_AGENT_MAX_TURNS` | `16` | 单任务最多动作轮数 |

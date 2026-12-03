@@ -32,7 +32,7 @@ fail=0
 chk() { if eval "$2"; then echo "  ✓ $1"; else echo "  ✗ $1"; fail=1; fi; }
 
 # ---------- 网关单元渲染 ----------
-sed -e "s#/data/lfx/op-agent-console-20261101/preview-gateway#/opt/tk/shell#g" \
+sed -e "s#/srv/toolchain/op-agent-console-20261101/preview-gateway#/opt/tk/shell#g" \
     -e "s#^User=hzzg#User=tester#" \
     -e "s#^Group=hzzg#Group=tester#" \
     -e "s#WORKBENCH_PORT=18080#WORKBENCH_PORT=28080#" \
@@ -48,7 +48,7 @@ chk "Host 已改" "grep -q 'WORKBENCH_ALLOWED_HOSTS=portal.example.invalid' '$T/
 chk "ExecStart 指向 gateway-v2.py" "grep -q 'ExecStart=.*gateway-v2.py$' '$T/gw.service'"
 
 # ---------- 算子单元渲染 ----------
-sed -e "s#/data/lfx/op-agent-console-20261101#/opt/tk/op#g" \
+sed -e "s#/srv/toolchain/op-agent-console-20261101#/opt/tk/op#g" \
     -e "s#--port 18078#--port 28078#g" \
     "$R/operator/deploy/tk-operator-preview.service" > "$T/op.service"
 echo "算子单元渲染:"
@@ -57,10 +57,10 @@ chk "uvicorn 端口已改" "grep -q -- '--port 28078' '$T/op.service'"
 chk "WorkingDirectory 已改" "grep -q '^WorkingDirectory=/opt/tk/op/app/backend$' '$T/op.service'"
 
 # ---------- 模型平台单元渲染 ----------
-sed -e "s#/home/hzzg/workspace/model-corpus#/opt/tk/model#g" \
-    -e "s#root@61.241.77.3#root@10.0.0.8#g" \
+sed -e "s#/home/operator/workspace/model-corpus#/opt/tk/model#g" \
+    -e "s#root@198.51.100.3#root@10.0.0.8#g" \
     -e "s#31236#22222#g" \
-    -e "s#/home/hzzg/workspace/.ssh/KeyPair-fae2027.pem#/opt/tk/key.pem#g" \
+    -e "s#/home/operator/workspace/.ssh/compute-key.pem#/opt/tk/key.pem#g" \
     -e "s#/data/model_corpus#/opt/tk/cm#g" \
     -e "s#--port 8090#--port 28090#g" \
     "$R/model-platform/deploy/model-migration-platform.service" > "$T/mp.service"

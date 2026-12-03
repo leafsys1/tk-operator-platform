@@ -106,7 +106,7 @@ Conversation（对话，对应一个 DSH 会话）
 本机：工作区（agent 随便改，平时不下发任何东西）
         │  scripts/nm_test.sh '<测试命令>'
         ▼
-① rsync 工作区 → tk36:/data/lfx/op-agent/runs/<run_id>/ws
+① rsync 工作区 → tk36:/srv/toolchain/op-agent/runs/<run_id>/ws
 ② 测试命令写进 run.sh 并挂进容器执行：
    docker run --rm -v …/ws:/ws -v …/run.sh:/run.sh -v …/out:/out -w /ws <算子开发镜像> \
      bash -lc 'set -o pipefail; bash /run.sh 2>&1 | tee /out/run.log'

@@ -98,7 +98,7 @@ JAX→Ascend 运行栈，不能形成 910B1 编译、运行和精度证据：
   `build/xla_npu_env` 三项运行变量并固化进镜像配置后重跑；
 - 设备 0 独占探针通过：`default_backend()=="npu"`、`jax.devices()==[npu:0]`，AFIR 完成三段
   fusion 编译，`jax.jit(x*2+1)` 返回 `[3,5,7,9]`；前后 `npu-smi` 与完整日志保存在远端
-  `/data/lfx/op-agent/runs/task13-xla-npu-probe/`；
+  `/srv/toolchain/op-agent/runs/task13-xla-npu-probe/`；
 - 公共前置 #13 判定通过。下一项仅准备 #12 `lax.scan` 用例组，等待用户人工确认后才正式执行。
 
 ### 7.2 每项开工输入与验收草案

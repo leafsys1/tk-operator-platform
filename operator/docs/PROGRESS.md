@@ -165,7 +165,7 @@
   revision `2a55287…`、Python 3.11.17、JAX/JAXLIB 0.8.1、CANN 9.2.0-beta.2。无卡检查通过；
   设备 0 独占探针识别 `backend=npu / devices=[npu:0]`，AFIR 编译成功，阻塞式 `jax.jit`
   得到 `[3,5,7,9]`。首轮因缺 `ASCEND_MLIR_PYTHON_PATH` 真实失败，补齐官方环境配置后重跑通过；
-  证据在远端 `/data/lfx/op-agent/runs/task13-xla-npu-probe/`。下一项 #12 `lax.scan` 已落用例草案，
+  证据在远端 `/srv/toolchain/op-agent/runs/task13-xla-npu-probe/`。下一项 #12 `lax.scan` 已落用例草案，
   停在人工整组确认门禁前。
 - **优化交互改为“对话在前、记录在后”**：性能与优化页的新方向入口只跳到任务对话；
   用户发送自然语言方向后，才同时落为会话消息和 `optimization_ideas(source=conversation)`，再生成文字目标 objective、
@@ -1369,7 +1369,7 @@ cube 相关列对 vector 算子为 NA → 如实标 `unsupported`（「该算子
 一次对 v1.1 的复查（事实修正 + 缺失补齐 + 前后矛盾）落地并实测，逐条证据：
 
 - **门禁校验器 v1**：`backend/app/services/gate.py` + `GET /api/runs/{id}/gate`（`?write=true` 落 `gate_report.json`）；fail code 与三个契约文件（manifest / correctness.json / metrics.json）见 **`docs/gate-report-v1.md`**。
-- **设备互斥**：`backend/app/services/devices.py` 读 `npu-smi info -t proc-mem` 判占用（**HBM 占用不是判据**：8 张卡都常驻 ~3.4 GB 却无进程），plan 选空卡；`scripts/nm_test.sh` 在远端 `flock -n $OPX_REMOTE_ROOT/.locks/dev<N>.lock` 拿独占锁，拿不到 **exit 3（env_failed）不跑**。实测：`OPX_LOCK_OK devices=0 mode=exclusive`，锁文件与 owner 记录落在 `tk36:/data/lfx/op-agent/runs/.locks/dev0.{lock,owner}`，跑完容器无残留。
+- **设备互斥**：`backend/app/services/devices.py` 读 `npu-smi info -t proc-mem` 判占用（**HBM 占用不是判据**：8 张卡都常驻 ~3.4 GB 却无进程），plan 选空卡；`scripts/nm_test.sh` 在远端 `flock -n $OPX_REMOTE_ROOT/.locks/dev<N>.lock` 拿独占锁，拿不到 **exit 3（env_failed）不跑**。实测：`OPX_LOCK_OK devices=0 mode=exclusive`，锁文件与 owner 记录落在 `tk36:/srv/toolchain/op-agent/runs/.locks/dev0.{lock,owner}`，跑完容器无残留。
 - **版本对齐**：源码快照改成**内容哈希**并带 `truncated` 标志（原 size+mtime 会被 rsync/touch 误判「版本不一致」）；与 `nm_test.sh` 里那份实现**逐字节一致**（`test_snapshot.py` 直接抽脚本里的代码对比）。判据档落到 `projects/tasks.criteria_ref`（`档名@档版本`）；镜像 digest 回填 **94/98**（`backend/scripts/sync_image_meta.py`：`docker images --digests` 30 条 + 本地构建镜像 image ID 兜底 64 条）；`runs.suite_version_id`（指向不存在的表）→ `suite_ref`。
 - **事实修正（F1–F9）**：默认镜像从「起得来但跑不了算子」的 `ascendhub/cann:9.2.0-beta.2-910b` 切到 `lfx-op-dev-910b:torch210-cann910`（并摘掉工具链镜像的 `is_op_dev`、回填 torch/digest）；P0 手工登记的假 usage 行标 `is_demo=1`；删双真相源的 `tasks.spec_json`（旧值搬进 `spec_versions`）；501 的理由改成「四动作适配器未实装」（不再说容器没验过）；V5 改 ✅（方案 §9.1 已回填）。
 - **CANNBot skills 落地**：`scripts/install_skills.sh` 装进**任务工作区**（原来在 Hermes scratch，空闲 24h 会清；且 symlink 指向同样会被清的 `~/.cache/cannbot`）→ 40 skills / 3 agents / 1274 文件、零残留 symlink、`ops/dsh/skills.lock` 记 commit + 逐文件 sha256。

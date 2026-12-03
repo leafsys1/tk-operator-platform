@@ -372,11 +372,11 @@ class GatewayRoutingTest(unittest.TestCase):
             with self.assertRaises((ValueError, OSError)): gateway.load_credentials(p + '.link')
 
     def test_environment_preview_configuration_requires_explicit_settings(self):
-        cfg = gateway.config_from_env({'WORKBENCH_BIND': '0.0.0.0', 'WORKBENCH_ALLOWED_CIDRS': '127.0.0.0/8,172.16.111.0/24',
+        cfg = gateway.config_from_env({'WORKBENCH_BIND': '0.0.0.0', 'WORKBENCH_ALLOWED_CIDRS': '127.0.0.0/8,192.0.2.0/24',
                                        'WORKBENCH_ALLOWED_HOSTS': 'preview.internal:18080', 'WORKBENCH_PREVIEW_GATE': '1',
                                        'WORKBENCH_OPERATOR_READONLY': '1', 'WORKBENCH_REWRITE': '0'})
         self.assertEqual(cfg['address'], ('0.0.0.0', 18080))
-        self.assertEqual(cfg['allowed_cidrs'], ['127.0.0.0/8', '172.16.111.0/24'])
+        self.assertEqual(cfg['allowed_cidrs'], ['127.0.0.0/8', '192.0.2.0/24'])
         self.assertTrue(cfg['operator_readonly']); self.assertFalse(cfg['rewrite'])
         self.assertTrue(cfg['auth_required'])
         self.assertFalse(gateway.config_from_env({'WORKBENCH_AUTH_REQUIRED': '0'})['auth_required'])

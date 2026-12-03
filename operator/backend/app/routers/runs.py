@@ -36,6 +36,10 @@ router = APIRouter(prefix="/api", tags=["runs"])
 
 logger = logging.getLogger(__name__)
 
+# 统一网关的上游读取超时是 30 秒。Agent 在长工具调用期间可能没有业务事件，
+# 因此 SSE 必须定期发送注释心跳，避免正常运行被代理误判为断流。
+SSE_HEARTBEAT_SECONDS = 15.0
+
 
 # ---------------------------------------------------------------- 智能体调用
 
@@ -57,7 +61,12 @@ async def job_events(job_id: int) -> StreamingResponse:
                 yield "event: done\ndata: {}\n\n"
                 return
             while True:
-                ev = await q.get()
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=SSE_HEARTBEAT_SECONDS)
+                except asyncio.TimeoutError:
+                    # SSE 注释不会触发前端 message 事件，只用于让各层代理保持连接。
+                    yield ": keep-alive\n\n"
+                    continue
                 if ev is None:
                     yield "event: done\ndata: {}\n\n"
                     break

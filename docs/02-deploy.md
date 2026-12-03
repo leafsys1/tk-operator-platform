@@ -9,7 +9,7 @@ vi deploy/site.env        # 改 5 处：TARGET_HOST / RUN_USER / 三个 *_ROOT /
 
 `site.env` 已在 `.gitignore` 里，不会误提交。所有脚本从它读，**脚本本身不用改**。
 
-现场真值（`172.16.111.102` 那台）标在注释里，**换机器不能照抄**：
+现场真值（`192.0.2.102` 那台）标在注释里，**换机器不能照抄**：
 `OPERATOR_ROOT` / `MODEL_ROOT` / `SHELL_ROOT` / `COMPUTE_SSH` / `COMPUTE_KEY`。
 
 ## 1. 三条命令
@@ -57,7 +57,7 @@ bash deploy/verify.sh                  # 验收（不通过就不要交付）
 
 ```bash
 sqlite3 "$OPERATOR_ROOT/data/opx.db" \
-  "update endpoints set base_url='https://tokens.tiankuan.com/v1',
+  "update endpoints set base_url='https://gateway.example.com/v1',
    model='deepseek-v4.1-flash-1017', is_active=1 where id=1;"
 ```
 
@@ -88,7 +88,7 @@ zstd -dc session.*.jsonl.zstd | grep -o '"model":"[^"]*"' | sort | uniq -c
 部署完只有 `0.0.0.0:18080` 对外，两个平台都是回环。`verify.sh` 会断言这一点。
 
 ```bash
-sudo ufw allow from 172.16.111.0/24 to any port 18080 proto tcp
+sudo ufw allow from 192.0.2.0/24 to any port 18080 proto tcp
 sudo ufw deny 18080            # 如果不用 ufw 就写 iptables，别把 18078/8090 放出去
 ```
 

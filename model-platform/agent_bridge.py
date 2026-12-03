@@ -278,6 +278,20 @@ class AgentLoop(object):
             if time.time() - t0 > self.max_wall:
                 self.stop_reason = "wall_timeout"
                 break
+            # 保留最后 2 轮：不再探索，必须"写入口 + 自己复验"。
+            # 之前的失败模式是最后一轮才写 entry.py，写完就撞 max_turns，
+            # 于是产物从未被它自己验证过（tacotron2 三次重演）。
+            left = self.max_turns - turn + 1
+            if left <= 2 and not getattr(self, "_reserve_nudged", False):
+                self._reserve_nudged = True
+                messages.append({"role": "user", "content":
+                                 "只剩 %d 轮（当前第 %d 轮）。立即停止探索："
+                                 "本轮必须用 write_entry 一次性写全可用的 entry.py"
+                                 "（content 要完整，不要省略依赖引导与前向补丁）；"
+                                 "最后一轮必须 run_probe 自检，判定只认 VERDICT=LOAD-OK。"
+                                 % (left, turn)})
+                self._emit("agent", "warn",
+                           "只剩 %d 轮：转入收尾（写 entry.py + run_probe 复验）" % left)
             try:
                 content, raw = self.client.chat(messages)
             except LlmError as e:

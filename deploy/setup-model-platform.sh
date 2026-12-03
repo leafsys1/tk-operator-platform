@@ -2,7 +2,7 @@
 # =============================================================================
 # 步骤 2/3 —— 部署模型迁移工作台
 #
-# 在 172.16.111.102（TARGET_HOST）上以 RUN_USER 执行：
+# 在 192.0.2.102（TARGET_HOST）上以 RUN_USER 执行：
 #     bash deploy/setup-model-platform.sh
 #
 # 注意这个平台的特殊之处（别按「agent 平台」的思路排查）：
@@ -65,10 +65,10 @@ ok "自检通过"
 
 # ---------- 6. systemd ----------
 info "安装并启动 systemd 单元"
-sed -e "s#/home/hzzg/workspace/model-corpus#${MODEL_ROOT}#g" \
-    -e "s#root@61.241.77.3#${COMPUTE_SSH}#g" \
+sed -e "s#/home/operator/workspace/model-corpus#${MODEL_ROOT}#g" \
+    -e "s#root@198.51.100.3#${COMPUTE_SSH}#g" \
     -e "s#31236#${COMPUTE_PORT}#g" \
-    -e "s#/home/hzzg/workspace/.ssh/KeyPair-fae2027.pem#${COMPUTE_KEY}#g" \
+    -e "s#/home/operator/workspace/.ssh/compute-key.pem#${COMPUTE_KEY}#g" \
     -e "s#/data/model_corpus#${COMPUTE_MODEL_ROOT}#g" \
     -e "s#--port 8090#--port ${MODEL_PORT}#g" \
     "$REPO_DIR/model-platform/deploy/model-migration-platform.service" > /tmp/tk-model-platform.service \

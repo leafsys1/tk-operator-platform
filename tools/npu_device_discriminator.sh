@@ -2,10 +2,10 @@
 # 判别实验：把可见设备设为不存在的 99，若仍 PASS 说明走 CPU 路径（非真机计算）。
 set -u
 IMG=lfx-op-dev-910b:torch210-cann910
-WS=/data/lfx/op-agent-console-20261101/app/workspaces/cann-ops
+WS=/srv/toolchain/op-agent-console-20261101/app/workspaces/cann-ops
 NAME=tk-devprobe-$(date +%s)
 BIN=/ws/ops/bid_elementwise_sub_20261101/build/bid_elementwise_sub_20261101
-SECCOMP=/data/lfx/op-agent-console-20261101/config/docker-18.09-default.json
+SECCOMP=/srv/toolchain/op-agent-console-20261101/config/docker-18.09-default.json
 echo "=== 容器内可见设备数量探测 (ASCEND_RT_VISIBLE_DEVICES=99) ==="
 docker run --rm --name "$NAME" \
   --privileged --security-opt seccomp="$SECCOMP" \

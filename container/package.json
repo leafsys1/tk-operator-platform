@@ -1,0 +1,9 @@
+{
+  "name": "tiankuan-toolchain-harness",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.3-alpha.3"
+  },
+  "packageManager": "pnpm@10.34.9"
+}

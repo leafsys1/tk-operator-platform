@@ -5,7 +5,7 @@
   客户在网页输入模型 -> 后端判定走「经验快速路径」还是「逐步迁移路径」
   -> 实时把阶段进度推给网页。
 
-复用 /data/model migration/platform/harness 的阶段模型：
+沿用模型迁移工作台的阶段模型：
   resolve -> match_recipe -> prepare_env -> adapt -> validate_infer -> quality -> deliver
 
 存储：SQLite（jobs / events），与 harness 的 store.py 同构。
@@ -15,11 +15,16 @@
 用法: python3 app.py [--port 8090] [--root /data/model_corpus]
 """
 import argparse
+import ctypes
+import errno
 import json
 import os
 import re
+import shlex
+import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -30,11 +35,12 @@ ROOT = os.environ.get("CORPUS_ROOT", "/data/model_corpus")
 PROBE = os.path.join(ROOT, "_probe", "probe.sh")
 
 # ---------------------------------------------------------------- 算力服务器
-# 拓扑：虚拟机放代码 + 平台；算力服务器（61.241.77.3）放权重 + NPU。
+# 拓扑：控制台运行平台，算力服务器保存模型权重并提供加速设备。
 # 因此"迁移"这件事必须通过 SSH 到算力服务器上执行，
 # 平台本身只负责编排 + 把过程流式推给前端。
 NPU_SH = os.environ.get("NPU_SH")   # 为空时按当前 ROOT 延迟推导
 REMOTE_ROOT = os.environ.get("REMOTE_ROOT", "/data/model_corpus")
+MODEL_SSH_TARGET = os.environ.get("MODEL_SSH_TARGET", "compute.example.com")
 
 
 def _npu_sh():
@@ -225,6 +231,10 @@ def load_recipes():
                        "fingerprint": p.get("fingerprint") or {},
                        "entry_sha16": p.get("entry_sha16") or "",
                        "verified_at": p.get("verified_at") or "",
+                       # note/metrics 是历史适配的浓缩结论，之前被丢掉，
+                       # 导致 Agent 拿不到"上次怎么跑通的"，只能从零重探。
+                       "note": p.get("note") or "",
+                       "metrics": p.get("metrics") or {},
                        "authoritative": bool(p.get("authoritative"))}
     return ok
 
@@ -244,6 +254,120 @@ _PIT = {"entries": [], "loaded": 0}
 
 
 DELIV = os.path.join(ROOT, "_delivery")
+DELIVERY_REQUIRED = ("DEPLOY.md", "TEST_REPORT.md", "run.sh", "entry.py",
+                     "npu_shim.py", "validate_delivery.py", "weights_manifest.json")
+_DELIVERY_LOCKS = {}
+_DELIVERY_LOCKS_GUARD = threading.Lock()
+_CORPUS_WRITE_LOCK = threading.Lock()
+
+
+class DeliveryError(RuntimeError):
+    """交付失败必须终止当前任务，不能继续标记迁移成功。"""
+
+    def __init__(self, message, exit_code=1):
+        super().__init__(message)
+        self.exit_code = exit_code or 1
+
+
+def _delivery_lock(pkg):
+    with _DELIVERY_LOCKS_GUARD:
+        return _DELIVERY_LOCKS.setdefault(pkg, threading.Lock())
+
+
+def _validate_delivery(path):
+    missing = [name for name in DELIVERY_REQUIRED
+               if not os.path.isfile(os.path.join(path, name))
+               or not os.path.getsize(os.path.join(path, name))]
+    if missing:
+        raise DeliveryError("交付包缺少或包含空核心文件：%s" % ", ".join(missing))
+    with open(os.path.join(path, "weights_manifest.json"), encoding="utf-8") as f:
+        if not isinstance(json.load(f), dict):
+            raise DeliveryError("交付包 weights_manifest.json 格式无效")
+
+
+def _publish_delivery(staging, target):
+    """同文件系统原子替换完整目录；发布失败时原包保持原位。"""
+    if not os.path.lexists(target):
+        os.replace(staging, target)
+        return
+    if os.path.islink(target) or not os.path.isdir(target):
+        raise DeliveryError("交付目录不是普通目录，拒绝覆盖：%s" % target)
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = getattr(libc, "renameat2", None)
+    if exchange is None:
+        raise OSError(errno.ENOTSUP, "系统不支持交付目录原子交换")
+    exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                        ctypes.c_char_p, ctypes.c_uint)
+    exchange.restype = ctypes.c_int
+    if exchange(-100, os.fsencode(staging), -100, os.fsencode(target), 2):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
+def _generate_and_sync_delivery(model, pkg, mdir=None, agent_res=None):
+    """只构建当前模型；完整回同步并校验后，才发布页面下载使用的包。"""
+    if not pkg or pkg in (".", "..") or any(ch in pkg for ch in ("/", "\\", "\x00")):
+        raise DeliveryError("非法交付包名称")
+    with _delivery_lock(pkg):
+        staging = None
+        try:
+            command = "cd %s && CORPUS_ROOT=%s timeout 300 python3 make_delivery.py --model %s" % (
+                shlex.quote(REMOTE_ROOT + "/_tools"), shlex.quote(REMOTE_ROOT),
+                shlex.quote(model))
+            rc, out = npu(command, 360)
+            if rc:
+                detail = (out or "").strip().splitlines()
+                raise DeliveryError("交付包生成脚本返回 %s：%s" % (
+                    rc, detail[-1][:240] if detail else "未返回错误详情"), rc)
+
+            remote_pkg = REMOTE_ROOT + "/_delivery/" + pkg
+            lock = REMOTE_ROOT + "/_delivery/.locks/" + pkg + ".lock"
+            check = (
+                "import json,os,sys; p=sys.argv[1]; "
+                "required=%r; "
+                "missing=[f for f in required if not os.path.isfile(os.path.join(p,f)) "
+                "or not os.path.getsize(os.path.join(p,f))]; "
+                "assert not missing, 'missing delivery files: '+', '.join(missing); "
+                "assert isinstance(json.load(open(os.path.join(p,'weights_manifest.json'),"
+                "encoding='utf-8')),dict), 'invalid weights manifest'; print('READY')"
+            ) % (DELIVERY_REQUIRED,)
+            rc, out = npu("flock -s %s python3 -c %s %s" % (
+                shlex.quote(lock), shlex.quote(check), shlex.quote(remote_pkg)), 90)
+            if rc:
+                raise DeliveryError("远端交付包完整性校验失败：%s" % (out or "")[-240:], rc)
+
+            delivery_root = os.path.join(ROOT, "_delivery")
+            os.makedirs(delivery_root, exist_ok=True)
+            staging = tempfile.mkdtemp(prefix=".sync-%s-" % pkg, dir=delivery_root)
+            target = os.path.join(delivery_root, pkg)
+            p = subprocess.run(
+                ["rsync", "-az", "--rsync-path=flock -s %s rsync" % shlex.quote(lock),
+                 "-e", _ssh_e(), MODEL_SSH_TARGET + ":" + shlex.quote(remote_pkg + "/"),
+                 staging + os.sep], capture_output=True, text=True, timeout=180)
+            if p.returncode:
+                raise DeliveryError("交付包回同步失败（rsync rc=%s）：%s；原下载包已保留" % (
+                    p.returncode, (p.stderr or p.stdout or "").strip()[-200:]), p.returncode)
+            _validate_delivery(staging)
+            report_error = None
+            if agent_res and agent_res.get("transcript"):
+                try:
+                    _write_agent_report(mdir, model, pkg, agent_res, output_dir=staging)
+                except Exception as e:  # noqa: BLE001
+                    report_error = str(e)[:120]
+            else:
+                previous = os.path.join(target, "AGENT_REPORT.md")
+                if os.path.isfile(previous) and not os.path.isfile(os.path.join(staging, "AGENT_REPORT.md")):
+                    shutil.copy2(previous, os.path.join(staging, "AGENT_REPORT.md"))
+            nfiles = len(os.listdir(staging))
+            _publish_delivery(staging, target)
+            return nfiles, report_error
+        except DeliveryError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise DeliveryError("交付包生成或回同步失败：%s；原下载包已保留" % str(e)[:240]) from e
+        finally:
+            if staging and os.path.isdir(staging):
+                shutil.rmtree(staging, ignore_errors=True)
 
 
 def load_deliveries():
@@ -253,7 +377,7 @@ def load_deliveries():
     items = []
     for name in sorted(os.listdir(DELIV)):
         d = os.path.join(DELIV, name)
-        if not os.path.isdir(d) or name in ("images", "archives"):
+        if not os.path.isdir(d) or name.startswith(".") or name in ("images", "archives"):
             continue
         it = {"package": name, "path": d}
         for f in ("DEPLOY.md", "TEST_REPORT.md", "ADAPTATION.md",
@@ -606,50 +730,87 @@ def enforce_size_limit(job_id, c, gb, label=""):
     return False
 
 
-def _register_in_corpus(model, cat, pkg):
+def _register_in_corpus(model, cat, pkg, mdir=None, gb=None):
     """把网页新迁成功的模型登记进 corpus_status.json（本机与算力服务器各一份）。
 
     没有这一步，make_delivery.py 会跳过它 -> 交付包为空目录。
     """
-    entry = {"model": model, "category": cat, "status": "migrated",
-             "package": pkg, "source": "web", "ts": time.time()}
-    # 远程：用 argv 传参，避免把 JSON 内联进 shell 的转义地狱
+    # 体积：能测就测，写进条目，前端"体积"列直接用这个字段
+    if gb is None and mdir:
+        try:
+            gb = dir_size_gb(mdir)
+        except Exception:  # noqa: BLE001
+            gb = None
+    # 锁住读改写，并原子发布清单；不同模型并发登记也不能互相覆盖或留下半份 JSON。
     rpy = (
-        "import json,os,sys\n"
-        "model,cat,pkg=sys.argv[1],sys.argv[2],sys.argv[3]\n"
-        "p='/data/model_corpus/_manifest/corpus_status.json'\n"
+        "import fcntl,json,os,sys,tempfile\n"
+        "root,model,cat,pkg=sys.argv[1:5]\n"
+        "gb=sys.argv[5] if len(sys.argv)>5 else ''\n"
+        "p=os.path.join(root,'_manifest','corpus_status.json')\n"
+        "os.makedirs(os.path.dirname(p),exist_ok=True)\n"
+        "lock=open(os.path.join(os.path.dirname(p),'.corpus_status.lock'),'a')\n"
+        "fcntl.flock(lock,fcntl.LOCK_EX)\n"
         "d=json.load(open(p,encoding='utf-8')) if os.path.isfile(p) else {'items':[]}\n"
+        "old=[x for x in d.get('items',[]) if x.get('model')==model]\n"
         "items=[x for x in d.get('items',[]) if x.get('model')!=model]\n"
-        "items.append({'model':model,'category':cat,'status':'migrated',"
+        "new=dict(old[0]) if old else {}\n"
+        "new.update({'model':model,'category':cat,'status':'migrated',"
         "'package':pkg,'source':'web'})\n"
+        "if gb:\n"
+        "    new['gb']=round(float(gb),3)\n"
+        "    new['size_bytes']=int(float(gb)*1073741824)\n"
+        "items.append(new)\n"
         "sc={}\n"
         "for x in items: sc[x.get('status','')]=sc.get(x.get('status',''),0)+1\n"
         "d['items']=items; d['status_count']=sc; d['total']=len(items)\n"
-        "json.dump(d,open(p,'w',encoding='utf-8'),ensure_ascii=False,indent=2)\n"
+        "fd,tmp=tempfile.mkstemp(prefix='.corpus-status-',dir=os.path.dirname(p))\n"
+        "try:\n"
+        "    with os.fdopen(fd,'w',encoding='utf-8') as f: "
+        "json.dump(d,f,ensure_ascii=False,indent=2)\n"
+        "    os.replace(tmp,p)\n"
+        "finally:\n"
+        "    if os.path.exists(tmp): os.unlink(tmp)\n"
         "print('REGISTERED',len(items))\n"
     )
-    try:
-        npu("cat > /tmp/_reg.py <<'PYEOF'\n%s\nPYEOF\npython3 /tmp/_reg.py %s %s %s"
-            % (rpy, model, cat, pkg), 120)
-    except Exception:  # noqa: BLE001
-        pass
+    rc, out = npu("python3 -c %s %s" % (
+        shlex.quote(rpy),
+        " ".join(shlex.quote(value) for value in
+                 (REMOTE_ROOT, model, cat, pkg, "" if gb is None else "%.3f" % gb))), 120)
+    if rc:
+        raise DeliveryError("模型交付清单登记失败：%s" % (out or "")[-240:], rc)
     # 本机
     fp = os.path.join(ROOT, "_manifest", "corpus_status.json")
-    try:
-        if os.path.isfile(fp):
-            d = json.load(open(fp, encoding="utf-8"))
-            items = [x for x in d.get("items", []) if x.get("model") != model]
-            items.append(entry)
-            d["items"] = items
-            sc = {}
-            for x in items:
-                k = x.get("status", "")
-                sc[k] = sc.get(k, 0) + 1
-            d["status_count"] = sc
-            d["total"] = len(items)
-            json.dump(d, open(fp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    except Exception:  # noqa: BLE001
-        pass
+    with _CORPUS_WRITE_LOCK:
+        try:
+            if os.path.isfile(fp):
+                d = json.load(open(fp, encoding="utf-8"))
+                old = next((x for x in d.get("items", []) if x.get("model") == model), {})
+                entry = dict(old)
+                entry.update({"model": model, "category": cat, "status": "migrated",
+                              "package": pkg, "source": "web", "ts": time.time()})
+                if gb is not None:
+                    entry["gb"] = round(float(gb), 3)
+                    entry["size_bytes"] = int(float(gb) * 1073741824)
+                    entry["size_measured_at"] = time.strftime("%F %T")
+                items = [x for x in d.get("items", []) if x.get("model") != model]
+                items.append(entry)
+                d["items"] = items
+                sc = {}
+                for x in items:
+                    k = x.get("status", "")
+                    sc[k] = sc.get(k, 0) + 1
+                d["status_count"] = sc
+                d["total"] = len(items)
+                fd, temporary = tempfile.mkstemp(prefix=".corpus-status-", dir=os.path.dirname(fp))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(d, f, ensure_ascii=False, indent=2)
+                    os.replace(temporary, fp)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+        except Exception:  # noqa: BLE001
+            pass
 
 def download_model(model, job_id, c):
     """把模型从魔搭拉到算力服务器，并归位到对应分类目录。"""
@@ -688,6 +849,26 @@ def download_model(model, job_id, c):
 
     _st = threading.Thread(target=_probe_size, daemon=True)
     _st.start()
+
+    def _cache_mb():
+        """返回缓存目录当前 MB；失败返回 None。用于算本次增量。"""
+        try:
+            _rc, _out = npu("du -sm /tmp/ms_dl 2>/dev/null | cut -f1", 30)
+            lines = [x.strip() for x in (_out or "").splitlines() if x.strip()]
+            return int(lines[-1]) if lines else 0
+        except Exception:  # noqa: BLE001
+            return None
+
+    # 下载前基线：之后的进度只报"本次新增"，不再报缓存目录的总量
+    _base_mb = _cache_mb() or 0
+    try:
+        _st.join(3)          # 最多等 3 秒：尽量一开始就告诉用户这个模型多大
+    except Exception:  # noqa: BLE001
+        pass
+    _exp0 = _size_box.get("gb")
+    emit(c, job_id, "prepare_env", "running",
+         "开始下载 %s（%s）"
+         % (model, ("预计 %.2f GB" % _exp0) if _exp0 else "大小探测中，稍后补齐"))
     py = (
         "import sys\n"
         "from modelscope.hub.snapshot_download import snapshot_download\n"
@@ -716,12 +897,21 @@ def download_model(model, job_id, c):
             # 心跳：下载可能要几分钟，不发心跳前端会以为卡死了
             if time.time() - _last_hb > 30:
                 _last_hb = time.time()
-                rc2, cur = npu("du -sm /tmp/ms_dl 2>/dev/null | cut -f1", 30)
+                cur_mb = _cache_mb()
                 got = ""
-                try:
-                    got = "（已缓存 %.1f GB）" % (int(cur.strip()) / 1024.0)
-                except Exception:  # noqa: BLE001
-                    pass
+                if cur_mb is not None:
+                    delta = max(0, cur_mb - _base_mb)
+                    exp = _size_box.get("gb")
+                    got = "（本次已下载 %.2f GB" % (delta / 1024.0)
+                    if exp:
+                        try:
+                            pct = max(0, min(99, int(delta / 1024.0 / float(exp) * 100)))
+                        except Exception:  # noqa: BLE001
+                            pct = 0
+                        got += " / 预计 %.2f GB，%d%%" % (exp, pct)
+                    else:
+                        got += "，总量探测中"
+                    got += "）"
                 emit(c, job_id, "prepare_env", "running",
                      "下载中…%s 已用 %ds%s"
                      % (model.split("/")[-1], int(time.time() - _t0), got))
@@ -823,10 +1013,12 @@ def env_fingerprint(force=False):
 
 
 def _ssh_e():
-    return ("ssh -i %s -p 31236 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "
-            "-o UserKnownHostsFile=%s"
-            % (os.path.expanduser("~/.ssh/KeyPair-fae2027.pem"),
-               os.path.expanduser("~/.ssh/known_hosts")))
+    args = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
+    if port := os.environ.get("MODEL_SSH_PORT"):
+        args.extend(["-p", port])
+    if key := os.environ.get("MODEL_SSH_KEY"):
+        args.extend(["-i", os.path.expanduser(key)])
+    return shlex.join(args)
 
 
 def _probe_name(mdir):
@@ -847,13 +1039,52 @@ def sync_probe_meta(mdir, timeout=180):
         os.makedirs(local, exist_ok=True)
         p = subprocess.run(
             ["rsync", "-az", "--max-size=8m", "--timeout=60", "-e", _ssh_e(),
-             "root@61.241.77.3:%s/_probe/%s/" % (REMOTE_ROOT, name), local + "/"],
+             f"{MODEL_SSH_TARGET}:{REMOTE_ROOT}/_probe/{name}/", local + "/"],
             capture_output=True, text=True, timeout=timeout)
         if p.returncode != 0:
             return False, (p.stderr or "").strip().splitlines()[-1:] or ["rsync rc=%s" % p.returncode]
         return True, sorted(x for x in os.listdir(local) if os.path.isfile(os.path.join(local, x)))
     except Exception as e:  # noqa: BLE001
         return False, ["%s: %s" % (type(e).__name__, str(e)[:120])]
+
+
+def demote_failed_entry(mdir):
+    """上一次 LOAD-FAIL 的 entry.py 不要原样重放。
+
+    否则每轮回放都会撞同一个错，再把 28 轮预算重新烧一遍（tacotron2 实测）。
+    """
+    mark = os.path.join(ROOT, "_probe", _probe_name(mdir), "entry_failed.json")
+    if not os.path.isfile(mark):
+        return "NONE", ""
+    try:
+        sha = str(json.load(open(mark, encoding="utf-8")).get("sha16") or "")
+    except Exception:  # noqa: BLE001
+        return "NONE", ""
+    if not sha:
+        return "NONE", ""
+    cmd = ("M='%s'; [ -f \"$M/entry.py\" ] && S=$(sha256sum \"$M/entry.py\" | cut -c1-16) || S=''; "
+           "echo \"S=$S\"; if [ -n \"$S\" ] && [ \"$S\" = \"%s\" ]; then "
+           "mv \"$M/entry.py\" \"$M/entry.py.failed-%s\" && echo DEMOTED; fi"
+           % (mdir, sha, time.strftime("%Y%m%d-%H%M%S")))
+    rc, out = npu(cmd, 60)
+    cur = ""
+    for line in (out or "").splitlines():
+        if line.startswith("S="):
+            cur = line[2:].strip()
+    if "DEMOTED" in (out or ""):
+        try:
+            os.unlink(mark)
+        except OSError:
+            pass
+        return "DEMOTED", sha
+    return "OK", cur
+
+
+def mark_entry_failed(mdir, sha16):
+    d = os.path.join(ROOT, "_probe", _probe_name(mdir))
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "entry_failed.json"), "w", encoding="utf-8") as fh:
+        json.dump({"sha16": sha16, "at": time.strftime("%F %T")}, fh)
 
 
 def install_replay_entry(mdir, model):
@@ -866,9 +1097,20 @@ def install_replay_entry(mdir, model):
     """
     name = _probe_name(mdir)
     pkg = model.replace("/", "-").lower()
+    # 交付包里的 entry.py 有 30/116 与通用探针 probe_model.py 字节相同，那不是专用
+    # 入口。以前会照样装回模型目录，probe.sh 于是走"专用入口"分支跑通用探针，
+    # 必然 LOAD-FAIL 并升级 Agent。这里按 sha 识别并忽略。
     cmd = ("M='%(mdir)s'; PK='%(root)s/_delivery/%(pkg)s/entry.py'; "
-           "if [ -f \"$M/entry.py\" ]; then S=HAVE; "
-           "elif [ -f \"$PK\" ]; then cp -a \"$PK\" \"$M/entry.py\" && S=INSTALLED; "
+           "GEN='%(root)s/_probe/probe_model.py'; "
+           "G=$(sha256sum \"$GEN\" 2>/dev/null | cut -d' ' -f1); "
+           "isprobe(){ grep -q 'ROUTE_ORDER' \"$1\" 2>/dev/null && grep -q 'routes_tried' \"$1\" 2>/dev/null; }; "
+           "if [ -f \"$M/entry.py\" ]; then "
+           "  if isprobe \"$M/entry.py\"; then "
+           "    mv \"$M/entry.py\" \"$M/entry.py.scaffold-$(date +%%Y%%m%%d-%%H%%M%%S)\" && S=SCAFFOLD_REMOVED; "
+           "  else S=HAVE; fi; "
+           "elif [ -f \"$PK\" ]; then "
+           "  if isprobe \"$PK\"; then S=SCAFFOLD; "
+           "  else cp -a \"$PK\" \"$M/entry.py\" && S=INSTALLED; fi; "
            "else S=NONE; fi; "
            "echo \"ENTRY=$S\"; sha256sum \"$M/entry.py\" 2>/dev/null | cut -c1-16"
            % {"mdir": mdir, "root": REMOTE_ROOT, "pkg": pkg})
@@ -907,13 +1149,12 @@ def decide_route(model):
 
 # ---------------------------------------------------------------- Agent 配置
 def _agent_key():
-    """按优先级找 API Key：env > _platform/agent.key > 算子平台 secrets（同网关）。"""
+    """按优先级找 API Key：env > 配置的密钥文件 > 本地 agent.key。"""
     env = os.environ.get("MODEL_AGENT_KEY")
     if env:
         return env.strip()
     for p in (os.environ.get("MODEL_AGENT_KEY_FILE"),
-              os.path.join(ROOT, "_platform", "agent.key"),
-              "/data/lfx/op-agent-console-20261101/secrets/values/server-active-endpoint.key"):
+              os.path.join(ROOT, "_platform", "agent.key")):
         if p and os.path.isfile(p):
             try:
                 return open(p, encoding="utf-8").read().strip()
@@ -925,13 +1166,17 @@ def _agent_key():
 def agent_config():
     return {
         "enabled": os.environ.get("MODEL_AGENT_ENABLED", "1") not in ("0", "false", "False"),
-        "base_url": os.environ.get("MODEL_AGENT_BASE_URL", "https://tokens.tiankuan.com/v1"),
+        "base_url": os.environ.get("MODEL_AGENT_BASE_URL", "https://api.deepseek.com/v1"),
         "model": os.environ.get("MODEL_AGENT_MODEL", "deepseek-v4.1-flash-1017"),
         "key": _agent_key(),
-        "max_turns": int(os.environ.get("MODEL_AGENT_MAX_TURNS", "16")),
-        "max_wall": float(os.environ.get("MODEL_AGENT_MAX_WALL", "1800")),
+        # 源码型仓库（E 桶）在 16 轮里常常刚装完依赖就到顶，默认放宽到 28 轮；
+        # 环境变量仍可覆盖。
+        "max_turns": int(os.environ.get("MODEL_AGENT_MAX_TURNS", "28")),
+        "max_wall": float(os.environ.get("MODEL_AGENT_MAX_WALL", "2700")),
         # 代码类动作很长，1600 tokens 会被截断成非法 JSON（实测连续两轮解析失败）
-        "max_tokens": int(os.environ.get("MODEL_AGENT_MAX_TOKENS", "4000")),
+        # entry.py 动辄 9-10KB，4000 tokens 装不下会被截断成非法 JSON，
+        # 实测每次运行因此白丢 4-7 轮。
+        "max_tokens": int(os.environ.get("MODEL_AGENT_MAX_TOKENS", "8000")),
     }
 
 
@@ -1086,6 +1331,26 @@ class AgentSandbox(object):
 
 
 # ---------------------------------------------------------------- Agent 入口
+ENV_RX = [
+    re.compile(r"KeyError: 'flash_attn'"),
+    re.compile(r"cannot import name '(FlashCrossAttention|flash_attn_\w+)'"),
+    re.compile(r"requires 'torch-cluster'"),
+    re.compile(r"AclSetCompileopt|GEInitializeV2|SetPrecisionMode"),
+    re.compile(r"Torch not compiled with CUDA enabled"),
+    re.compile(r"libascend_hal\.so"),
+    re.compile(r"Failed to load the backend extension"),
+]
+
+
+def _is_env_error(err):
+    """共享层（镜像/桩/PYTHONPATH/算子）缺陷，而不是模型不兼容。
+
+    这类问题重试无意义：Agent 在容器里改不动镜像和桩，只会白烧 28 轮。
+    """
+    text = str(err or "")
+    return any(rx.search(text) for rx in ENV_RX)
+
+
 def run_agent(job_id, c, model, cat, mdir, card, decision, first_tail, first_err):
     """让 agent 上手；返回 dict（含 ok / transcript 路径 / 结论）。
 
@@ -1147,6 +1412,152 @@ def build_agent_brief(model, cat, mdir, decision, first_tail, first_err, box):
         % (pf.get("files"), "/".join(pf.get("configs") or ["无"]) or "无",
            pf.get("arch") or "未知", pf.get("weights")),
     ]
+    # ---- 历史适配知识注入 ----
+    # 曾经的失败模式：配方里明明写着"怎么跑通过"，模型目录里也有 ADAPTATION.md，
+    # 但 Agent 从第 1 轮开始重新探索，16 轮烧完还没进到加载。这里把历史结论
+    # 直接放进 brief，并要求先核对再动手。
+    def _read_model_file(name, limit):
+        p = os.path.join(mdir, name)
+        try:
+            if mdir.startswith(REMOTE_ROOT):
+                rc, out = npu("head -c %d -- '%s'" % (limit, p), 45)
+                return out[:limit] if rc == 0 and out.strip() else ""
+            if os.path.isfile(p):
+                return open(p, encoding="utf-8", errors="replace").read()[:limit]
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    _rec = decision.get("recipe") or {}
+    _hist = []
+    if _rec.get("note"):
+        _hist.append("配方注记：%s" % str(_rec["note"])[:1500])
+    if _rec.get("metrics"):
+        try:
+            _hist.append("配方指标：%s" % json.dumps(_rec["metrics"], ensure_ascii=False)[:700])
+        except Exception:  # noqa: BLE001
+            pass
+    if _rec.get("autodeps"):
+        _hist.append("配方依赖：%s" % ",".join(str(x) for x in _rec["autodeps"]))
+    _adapt = _read_model_file("ADAPTATION.md", 7000)
+    if _adapt:
+        _hist.append("模型目录 ADAPTATION.md（前次适配留下的结论）：\n" + _adapt)
+    _scaffold = False
+    _ent_path = os.path.join(mdir, "entry.py")
+    try:
+        if mdir.startswith(REMOTE_ROOT):
+            rc, out = npu("sha256sum -- '%s' '%s/_probe/probe_model.py' 2>/dev/null"
+                          % (_ent_path, REMOTE_ROOT), 45)
+            _shas = [l.split()[0] for l in (out or "").splitlines() if l.strip()]
+            _scaffold = len(_shas) == 2 and _shas[0] == _shas[1]
+        elif os.path.isfile(_ent_path):
+            _scaffold = (open(_ent_path, "rb").read()
+                         == open(os.path.join(ROOT, "_probe", "probe_model.py"), "rb").read())
+    except Exception:  # noqa: BLE001
+        _scaffold = False
+
+    if _hist:
+        lines += ["", "## 历史适配知识（平台注入，禁止从零重新探索）"] + _hist
+        lines += ["", "要求：先逐条核对上面的历史结论；能直接复现就不要重新试探；",
+                  "只有当历史做法与当前报错明确冲突时才换路线，并说明冲突在哪里。"]
+    if _scaffold:
+        lines += ["", "## 入口状态警告",
+                  "模型目录里的 entry.py 是通用探针 probe_model.py 的逐字节副本，",
+                  "不是专用入口，回放必然失败。必须写出真正的专用 entry.py：",
+                  "接受 --model / --out，结尾打印 VERDICT=LOAD-OK 或 VERDICT=LOAD-FAIL。"]
+
+    # ---- 路线卡：按模型特征注入已验证的适配套路 ----
+    # 卡片放在 <CORPUS>/_probe/_route_cards/*.md，首行 SIGNALS 决定是否注入。
+    # 只喂给 Agent，不改探针行为。
+    import glob as _glob
+    _sig = set()
+    try:
+        _cmd = ("find '%s' -maxdepth 3 \\( -name '*.ckpt' -o -name 'wrapper.py' "
+                "-o -name '*.pth' -o -name '*.safetensors' -o -name 'model_index.json' "
+                "-o -name 'hyperparams.yaml' \\) -printf '%%f\\n' 2>/dev/null | head -60" % mdir)
+        _rc, _out = npu(_cmd, 60)
+        _names = [l.strip().lower() for l in (_out or "").splitlines() if l.strip()]
+        if any(n.endswith(".ckpt") for n in _names):
+            _sig.add("ckpt")
+        if "wrapper.py" in _names:
+            _sig.add("wrapper")
+        if any(n.endswith(".pth") for n in _names):
+            _sig.add("pth")
+        if any(n.endswith(".safetensors") for n in _names):
+            _sig.add("safetensors")
+        if "model_index.json" in _names:
+            _sig.add("model_index")
+        if "hyperparams.yaml" in _names:
+            _sig.add("hyperparams")
+    except Exception:  # noqa: BLE001
+        _sig = set()
+    _picked = []
+    _cards_dir = os.path.join(ROOT, "_probe", "_route_cards")
+    if os.path.isdir(_cards_dir):
+        for _cp in sorted(_glob.glob(os.path.join(_cards_dir, "*.md"))):
+            if os.path.basename(_cp).lower() in ("readme.md", "index.md"):
+                continue      # 卡库说明，不是卡片
+            try:
+                _txt = open(_cp, encoding="utf-8", errors="replace").read()
+            except Exception:  # noqa: BLE001
+                continue
+            _head = "\n".join(_txt.splitlines()[:5])   # SIGNALS 必须在开头
+            _m = re.search(r"^SIGNALS:\s*(.+)$", _head, re.M)
+            if not _m:
+                continue
+            _want = {x.strip().lower() for x in _m.group(1).split(",") if x.strip()}
+            if "always" in _want or (_want & _sig):
+                _picked.append((os.path.basename(_cp), _txt[:4200]))
+        # 通用契约优先，其余最多两张
+        _picked.sort(key=lambda x: 0 if "always" in x[1][:200] else 1)
+        _picked = _picked[:3]   # contract + routing(always) + 特征卡(ckpt/wrapper)
+    if _picked:
+        lines += ["", "## 已知路线卡（按本模型特征匹配，优先采用，不要重新发明）"]
+        for _name, _txt in _picked:
+            lines += ["", "### 路线卡：%s" % _name, _txt]
+
+    lines += ["", "## 收工要求（平台会检查）",
+              "1. 必须用 write_entry 把跑通的加载方式写成模型目录的 entry.py。"
+              "只写在临时 run_py 里，下次回放还会失败，平台会在事件里告警。",
+              "2. entry.py 要自解释：docstring 写清模型结构、用哪个权重文件、"
+              "需要哪些额外依赖、踩过哪些坑——它是唯一的交接文件。",
+              "3. 需要额外 pip 包时：写在 entry.py 顶部注释里，并在 finish 的结论里"
+              "明确写「需要专用镜像 + 包名列表」。平台目前不会自动构建镜像，"
+              "人工据此建（参考 _runtime_builds/<model>-<日期>/ 的做法），否则换个容器又缺包。",
+              "4. 最后用 run_probe 复验，只认 VERDICT=LOAD-OK，不要伪报。"]
+
+    # ---- 上一轮 Agent 的记录（跨轮记忆）----
+    def _prev_agent_digest():
+        pj = os.path.join(ROOT, "_probe", _probe_name(mdir), "agent.jsonl")
+        try:
+            if os.path.isfile(pj):
+                with open(pj, encoding="utf-8", errors="replace") as fh:
+                    out = "".join(fh.readlines()[-14:])
+                rc = 0
+            else:
+                rc, out = npu("tail -n 14 -- '%s' 2>/dev/null" % pj, 45)
+        except Exception:  # noqa: BLE001
+            return ""
+        if rc != 0 or not (out or "").strip():
+            return ""
+        rows = []
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            act = r.get("action") or r.get("kind") or ""
+            obs = (r.get("observation") or r.get("error") or "").replace("\n", " ")
+            rows.append("轮%s %s：%s" % (r.get("turn"), act, obs[:240]))
+        return "\n".join(rows[-10:])
+
+    _prev = _prev_agent_digest()
+    if _prev:
+        lines += ["", "## 上一轮 Agent 记录（同一模型；结论可直接复用，禁止重复探索）", _prev]
+
     cfg = None
     for fn in ("config.json", "configuration.json"):
         try:
@@ -1308,6 +1719,78 @@ def _run_probe(job_id, c, cat, mdir, card):
     return bool(verdict), err, tail
 
 
+def replayability(mdir, model):
+    """返回 (ok, checks, blockers, facts)；必要时把本次镜像钉回 runtime_image.txt。"""
+    facts = {}
+    cmd = ("M='%s'; "
+           "E=no; [ -f \"$M/entry.py\" ] && E=yes; "
+           "P=no; if [ -f \"$M/entry.py\" ] && grep -q ROUTE_ORDER \"$M/entry.py\" 2>/dev/null "
+           "&& grep -q routes_tried \"$M/entry.py\" 2>/dev/null; then P=yes; fi; "
+           "S=no; for f in config.json configuration.json model_index.json hyperparams.yaml; do "
+           "[ -f \"$M/$f\" ] && S=yes; done; "
+           "I=no; [ -f \"$M/infer.py\" ] && I=yes; "
+           "R=''; [ -f \"$M/runtime_image.txt\" ] && R=$(tr -d '\n' < \"$M/runtime_image.txt\"); "
+           "X=no; if [ -n \"$R\" ] && docker image inspect \"$R\" >/dev/null 2>&1; then X=yes; fi; "
+           "echo \"E=$E|P=$P|S=$S|I=$I|R=$R|X=$X\""
+           % mdir)
+    rc, out = npu(cmd, 90)
+    for line in (out or "").splitlines():
+        if line.startswith("E=") and "|" in line:
+            for kv in line.strip().split("|"):
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    facts[k] = v
+            break
+
+    # 读配方（成功作业会在这里写好指纹）
+    rec = {}
+    rp = os.path.join(ROOT, "_probe", _probe_name(mdir), "recipe.json")
+    if os.path.isfile(rp):
+        try:
+            rec = json.load(open(rp, encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            rec = {}
+
+    # 镜像缺失就用本次指纹里的 image_id 补钉（这是"当时真的用的那个镜像"）
+    if not facts.get("R"):
+        image_id = ((rec.get("fingerprint") or {}).get("image_id") or "").strip()
+        if image_id:
+            npu("printf '%%s\\n' '%s' > \"%s/runtime_image.txt\"" % (image_id, mdir), 45)
+            facts["R"] = image_id
+            facts["X"] = "yes" if npu("docker image inspect '%s' >/dev/null 2>&1 && echo ok" % image_id, 45)[1].strip() == "ok" else "no"
+            facts.setdefault("pinned_now", "yes")
+
+    autodeps = rec.get("autodeps")
+    checks = {
+        "R1_entry_or_route": bool(
+            (facts.get("E") == "yes" and facts.get("P") != "yes")
+            or facts.get("S") == "yes" or facts.get("I") == "yes"),
+        "R2_pinned_image": bool(facts.get("R")) and facts.get("X") == "yes",
+        "R3_deps_known": isinstance(autodeps, list) or (bool(facts.get("R")) and facts.get("X") == "yes"),
+        "R4_fingerprint": bool((rec.get("fingerprint") or {}).get("token")),
+    }
+    blockers = [k for k, v in checks.items() if not v]
+    return (not blockers), checks, blockers, facts
+
+
+def _mark_replayable(mdir, model):
+    """把可回放性写进配方，并返回阻塞项列表。"""
+    ok, checks, blockers, facts = replayability(mdir, model)
+    rp = os.path.join(ROOT, "_probe", _probe_name(mdir), "recipe.json")
+    try:
+        rec = json.load(open(rp, encoding="utf-8")) if os.path.isfile(rp) else {}
+        rec["replayable"] = ok
+        rec["replay_checks"] = checks
+        rec["replay_blockers"] = blockers
+        rec["replay_checked_at"] = time.strftime("%F %T")
+        if facts.get("R"):
+            rec["runtime_image"] = facts["R"]
+        json.dump(rec, open(rp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    except Exception:  # noqa: BLE001
+        pass
+    return ok, blockers, facts
+
+
 def _persist_recipe(job_id, c, model, cat, mdir, agent_res, entry_state, entry_sha):
     """跑通后写复现包：把「怎么跑通的」和「当时的环境」一起记下来。
 
@@ -1408,9 +1891,8 @@ def _append_adaptation(model, agent_res, err):
         return False
 
 
-def _write_agent_report(mdir, model, pkg, agent_res):
+def _write_agent_report(mdir, model, pkg, agent_res, output_dir=None):
     """把 Agent 介入过程写进交付包，作为可审计证据（不是"我们修好了"的一句话）。"""
-    import base64
     name = _probe_name(mdir)
     tp = os.path.join(ROOT, "_probe", name, "agent.jsonl")
     rows = []
@@ -1447,16 +1929,29 @@ def _write_agent_report(mdir, model, pkg, agent_res):
           "", "> 判定口径：本包只有在 `run_probe` 复验出现 `VERDICT=LOAD-OK` 后才会生成；",
           "> agent 自述的成功不作为通过依据。", ""]
     text = "\n".join(L)
-    b64 = base64.b64encode(text.encode("utf-8")).decode()
-    rp = "%s/_delivery/%s" % (REMOTE_ROOT, pkg)
-    npu("D='%s'; if [ -d \"$D\" ]; then echo '%s' | base64 -d > \"$D/AGENT_REPORT.md\" && echo WROTE; "
-        "else echo NODIR; fi" % (rp, b64), 90)
-    lp = os.path.join(ROOT, "_delivery", pkg)
-    try:
-        os.makedirs(lp, exist_ok=True)
-        open(os.path.join(lp, "AGENT_REPORT.md"), "w", encoding="utf-8").write(text)
-    except Exception:  # noqa: BLE001
-        pass
+    lp = output_dir or os.path.join(ROOT, "_delivery", pkg)
+    os.makedirs(lp, exist_ok=True)
+    with open(os.path.join(lp, "AGENT_REPORT.md"), "w", encoding="utf-8") as f:
+        f.write(text)
+    # 后续回放会从远端同步；同生成器共用模型锁，原子保存最新审计，避免旧报告回流。
+    remote_pkg = REMOTE_ROOT + "/_delivery/" + pkg
+    report_lock = REMOTE_ROOT + "/_delivery/.locks/" + pkg + ".lock"
+    report_script = (
+        "import os,sys,tempfile\n"
+        "directory,text=sys.argv[1:]\n"
+        "if not os.path.isdir(directory): raise FileNotFoundError(directory)\n"
+        "fd,tmp=tempfile.mkstemp(prefix='.agent-report-',dir=os.path.dirname(directory))\n"
+        "try:\n"
+        "    with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(text)\n"
+        "    os.replace(tmp,os.path.join(directory,'AGENT_REPORT.md'))\n"
+        "finally:\n"
+        "    if os.path.exists(tmp): os.unlink(tmp)\n"
+    )
+    rc, out = npu("flock -x %s python3 -c %s %s %s" % (
+        shlex.quote(report_lock), shlex.quote(report_script),
+        shlex.quote(remote_pkg), shlex.quote(text)), 90)
+    if rc:
+        raise RuntimeError("Agent 记录远端保存失败：%s" % (out or "")[-120:])
     return text
 
 
@@ -1486,11 +1981,19 @@ def run_migration(job_id, model):
         # ---- ① 复现包落位：交付包里的入口装回语料目录 ----
         # probe.sh 优先用 $MDIR/entry.py。实测 111 个交付包有入口、语料目录只有 6 个，
         # 入口没落位，重跑就只能再走通用探针再失败一次。
+        _demoted, _dsha = demote_failed_entry(mdir)
+        if _demoted == "DEMOTED":
+            emit(c, job_id, "match_recipe", "warn",
+                 "上次验证失败的入口 entry.py（sha %s）已旁置，本次不再重放同一脚本" % _dsha)
         entry_state, entry_sha = install_replay_entry(mdir, model)
         if entry_state == "INSTALLED":
             emit(c, job_id, "match_recipe", "ok",
                  "复现包落位：已把交付包里的专用入口 entry.py 装回语料目录（sha %s）"
                  % entry_sha)
+        elif entry_state in ("SCAFFOLD", "SCAFFOLD_REMOVED"):
+            emit(c, job_id, "match_recipe", "warn",
+                 "交付包里的 entry.py 只是通用探针的副本，不是专用入口，已忽略（%s）；"
+                 "本次按通用探针/待重写专用入口处理" % entry_state)
 
         # ---- ② 路线判定 ----
         decision = decide_route(model)
@@ -1555,7 +2058,14 @@ def run_migration(job_id, model):
             else:
                 emit(c, job_id, "adapt", "warn",
                      "首次探测未通过 → Agent 接手（%s）" % (err or "见上方日志")[:120])
-            agent_res = run_agent(job_id, c, model, cat, mdir, card, decision, tail, err)
+            if _is_env_error(err):
+                emit(c, job_id, "adapt", "warn",
+                     "环境缺陷（ENV），不是模型问题：%s —— 跳过 Agent，避免空烧轮次"
+                     % (err or "")[:140])
+                agent_res = {"ok": False, "skipped": True,
+                             "summary": "环境缺陷（ENV）：%s" % (err or "")[:160]}
+            else:
+                agent_res = run_agent(job_id, c, model, cat, mdir, card, decision, tail, err)
             if agent_res.get("skipped"):
                 emit(c, job_id, "adapt", "warn",
                      "Agent 未启用，本条按普通失败处理：%s" % agent_res.get("summary"))
@@ -1570,6 +2080,16 @@ def run_migration(job_id, model):
                     ok, err, tail = True, None, tail2
                     agent_res["ok"] = True
                     agent_res["verified_by_platform"] = True
+                    # 平台复验只证明"这一次"跑通；只有专用 entry.py 落到模型目录，
+                    # 下次回放才不用再进 Agent。没落地就明确告警，别让下一次又白跑。
+                    _persisted = bool(agent_res.get("sandbox", {}).get("wrote_entry"))
+                    if _persisted:
+                        emit(c, job_id, "adapt", "ok",
+                             "Agent 已把专用入口写入模型目录，下次同模型回放不必再进 Agent")
+                    else:
+                        emit(c, job_id, "adapt", "warn",
+                             "Agent 未把入口固化到模型目录（只改在临时脚本里）"
+                             "，下次回放仍可能失败，需人工把结论写入 entry.py")
                 else:
                     ok, err, tail = False, (err2 or err), tail2
                     if agent_res.get("ok"):
@@ -1630,72 +2150,32 @@ def run_migration(job_id, model):
 
             emit(c, job_id, "deliver", "running", "生成交付包（DEPLOY/TEST_REPORT/run.sh…）…")
             pkg = model.replace("/", "-").lower()
-            _register_in_corpus(model, cat, pkg)
-            rc2, out2 = npu(
-                "cd %s/_tools && CORPUS_ROOT=%s timeout 300 python3 make_delivery.py"
-                % (REMOTE_ROOT, REMOTE_ROOT), 360)
-            if rc2 != 0:
-                emit(c, job_id, "deliver", "warn",
-                     "交付包生成脚本返回 %s：%s"
-                     % (rc2, out2.strip().splitlines()[-1][:140] if out2.strip() else ""))
+            _register_in_corpus(model, cat, pkg, mdir=mdir)
+            nfiles, report_error = _generate_and_sync_delivery(
+                model, pkg, mdir=mdir, agent_res=agent_res)
             if agent_res and agent_res.get("transcript"):
-                try:
-                    _write_agent_report(mdir, model, pkg, agent_res)
+                if report_error:
+                    emit(c, job_id, "deliver", "warn", "Agent 记录写入失败：%s" % report_error)
+                else:
                     emit(c, job_id, "deliver", "ok",
                          "Agent 介入记录已写入交付包（AGENT_REPORT.md，可审计）")
-                except Exception as e:  # noqa: BLE001
-                    emit(c, job_id, "deliver", "warn", "Agent 记录写入失败：%s" % str(e)[:120])
-
-            local_pkg = os.path.join(ROOT, "_delivery", pkg)
-            os.makedirs(local_pkg, exist_ok=True)
-            # 交付包里的入口必须是「当前真的能跑通的那份」。实测发现交付包里的
-            # entry.py 还停在 10-19 的旧版本（85637 B），而语料目录已经是 agent
-            # 改写后的 5142 B —— 客户拿到手还是跑不通。语料目录为准，反推回包。
-            rc_s, out_s = npu(
-                "M='%s/%s/entry.py'; P='%s/_delivery/%s/entry.py'; "
-                "if [ ! -f \"$M\" ]; then echo NO_ENTRY; "
-                "elif [ ! -f \"$P\" ] || ! cmp -s \"$M\" \"$P\"; then "
-                "cp -a \"$M\" \"$P\" && echo SYNCED; else echo SAME; fi"
-                % (REMOTE_ROOT, _probe_name(mdir), REMOTE_ROOT, pkg), 60)
-            _st = (out_s or "").strip().splitlines()[-1:] or [""]
-            if _st[0] == "SYNCED":
-                emit(c, job_id, "deliver", "ok",
-                     "交付包入口已按语料目录更新（旧包里的入口和现在跑通的不一致）")
-            # make_delivery.py 是**全量重建**（实测重建 100+ 个包要跑几分钟），
-            # 它跑到哪一步决定了我们的包此刻在不在 —— 立刻检查会撞上"还没轮到"。
-            # 所以在算力机上等它落地（最多 150s），而不是查一次就下结论。
-            have_remote = False
-            _deadline = time.time() + 150
-            while time.time() < _deadline:
-                rc3, out3 = npu("ls %s/_delivery/%s 2>/dev/null | wc -l"
-                                % (REMOTE_ROOT, pkg), 60)
-                if rc3 == 0 and out3.strip().isdigit() and int(out3.strip()) > 0:
-                    have_remote = True
-                    break
-                time.sleep(5)
-            if not have_remote:
-                emit(c, job_id, "deliver", "warn",
-                     "等了 150s 仍没等到 %s 的交付包（make_delivery.py 可能还在重建，"
-                     "或被它的 timeout 300 打断）" % pkg)
-            if have_remote:
-                p_rs = subprocess.run(
-                    ["rsync", "-az", "-e", _ssh_e(),
-                     "root@61.241.77.3:%s/_delivery/%s/" % (REMOTE_ROOT, pkg),
-                     local_pkg + "/"], capture_output=True, text=True, timeout=180)
-                # 回同步失败必须说出来：本地镜像是页面下载的来源，静默失败会
-                # 让"交付包已生成"变成假话（实测因此发过一份旧入口的包）。
-                if p_rs.returncode != 0:
-                    emit(c, job_id, "deliver", "warn",
-                         "交付包回同步失败（rsync rc=%s）：%s —— 页面下载的仍是旧内容"
-                         % (p_rs.returncode, (p_rs.stderr or "").strip()[-160:]))
-                nfiles = len(os.listdir(local_pkg)) if os.path.isdir(local_pkg) else 0
-                emit(c, job_id, "deliver", "ok",
-                     "交付包已生成：%s.tar.gz（%d 个文件），可在页面「交付产物」下载"
-                     % (pkg, nfiles))
-            else:
-                emit(c, job_id, "deliver", "warn", "交付包未生成（%s）" % pkg)
+            emit(c, job_id, "deliver", "ok",
+                 "交付包已生成并完整同步：%s.tar.gz（%d 个文件），可在页面「交付产物」下载"
+                 % (pkg, nfiles))
 
             _persist_recipe(job_id, c, model, cat, mdir, agent_res, entry_state, entry_sha)
+            try:
+                _ok, _blockers, _facts = _mark_replayable(mdir, model)
+                if _ok:
+                    emit(c, job_id, "deliver", "ok",
+                         "可回放性校验通过：入口/路线 + 镜像 %s + 依赖 + 环境指纹 四件齐备"
+                         % (_facts.get("R") or "-")[:18])
+                else:
+                    emit(c, job_id, "deliver", "warn",
+                         "可回放性不足，配方已标记 replayable=false；缺 %s"
+                         % ",".join(_blockers))
+            except Exception as _e:  # noqa: BLE001
+                emit(c, job_id, "deliver", "warn", "可回放性校验异常：%s" % str(_e)[:120])
             if agent_res and agent_res.get("ok"):
                 _append_adaptation(model, agent_res, err)
                 emit(c, job_id, "deliver", "ok",
@@ -1714,6 +2194,12 @@ def run_migration(job_id, model):
                           ensure_ascii=False), job_id))
         else:
             emit(c, job_id, "quality", "failed", err or "加载未通过")
+            # 记下失败的入口，下一次回放直接旁置，不重复烧 Agent 预算
+            if entry_state in ("HAVE", "INSTALLED") and entry_sha:
+                try:
+                    mark_entry_failed(mdir, entry_sha)
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 pj = os.path.join(ROOT, "_probe", _probe_name(mdir), "probe.json")
                 if os.path.isfile(pj):
@@ -1755,6 +2241,11 @@ def run_migration(job_id, model):
             c.execute("UPDATE jobs SET status='failed', phase='quality', exit_code=1, "
                       "finished_at=?, error=? WHERE job_id=?",
                       (time.time(), err, job_id))
+    except DeliveryError as e:
+        emit(c, job_id, "deliver", "failed", str(e))
+        c.execute("UPDATE jobs SET status='failed', phase='deliver', exit_code=?, "
+                  "error=?, finished_at=? WHERE job_id=?",
+                  (e.exit_code, str(e)[:500], time.time(), job_id))
     except Exception as e:  # noqa: BLE001
         try:
             emit(c, job_id, "adapt", "failed", "执行异常：%s" % e)
@@ -1846,15 +2337,17 @@ class H(BaseHTTPRequestHandler):
             if not pkg or "/" in pkg or ".." in pkg:
                 return self._json({"error": "缺少或非法的 package 参数"}, 400)
             src = os.path.join(ROOT, "_delivery", pkg)
-            if not os.path.isdir(src):
-                return self._json({"error": "交付包不存在：%s" % pkg}, 404)
             import io
             import tarfile
-            buf = io.BytesIO()
-            # 解压后得到 <pkg>/ 目录，与 zip 版结构一致
-            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                tf.add(src, arcname=pkg)
-            data = buf.getvalue()
+            # 归档读取期间禁止切换同模型目录，避免文件来自两个不同版本。
+            with _delivery_lock(pkg):
+                if not os.path.isdir(src):
+                    return self._json({"error": "交付包不存在：%s" % pkg}, 404)
+                buf = io.BytesIO()
+                # 解压后得到 <pkg>/ 目录，与 zip 版结构一致
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    tf.add(src, arcname=pkg)
+                data = buf.getvalue()
             fn = "%s.tar.gz" % pkg
             self.send_response(200)
             self.send_header("Content-Type", "application/gzip")
@@ -2123,6 +2616,7 @@ def main():
     global ROOT
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--root", default=ROOT)
     a = ap.parse_args()
 
@@ -2140,8 +2634,8 @@ def main():
         print("[startup] 清理中断任务失败:", _e)
     ROOT = a.root
     db().close()
-    srv = ThreadingHTTPServer(("0.0.0.0", a.port), H)
-    print("迁移平台后端已启动: http://0.0.0.0:%d  语料根目录=%s" % (a.port, ROOT), flush=True)
+    srv = ThreadingHTTPServer((a.host, a.port), H)
+    print("迁移平台后端已启动: http://%s:%d  语料根目录=%s" % (a.host, a.port, ROOT), flush=True)
     srv.serve_forever()
 
 

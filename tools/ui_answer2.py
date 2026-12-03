@@ -4,9 +4,9 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
-BASE = 'http://172.16.111.102:18080'
-OUT = '/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+BASE = 'http://192.0.2.102:18080'
+OUT = '/home/operator/.hermes/workspace/tk-unified-workbench'
 ANSWER = ('1) 广播最大秩限 8 维；广播后元素总数不设额外上限，按显存/内存自然约束；超限统一返回拒绝码。\n'
           '2) 拒绝码就用这三类固定值：非法布局 EPARAM_LAYOUT、秩超限 EPARAM_RANK、dtype 不支持 EPARAM_DTYPE；'
           '错误信息统一格式 "ERR <code>: <reason>"。正确性口径采用项目默认：参考实现 torch CPU 的 a-b 一一对应，'
@@ -17,7 +17,7 @@ ANSWER = ('1) 广播最大秩限 8 维；广播后元素总数不设额外上限
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     page = b.new_page(viewport={'width': 1600, 'height': 1000})
     errs = []
     page.on('pageerror', lambda e: errs.append(str(e)))

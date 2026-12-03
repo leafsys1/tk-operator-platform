@@ -3,14 +3,14 @@
 ## 部署拓扑（重要）
 
 ```
-虚拟机 172.16.111.102  ← 平台在这里跑       算力服务器 61.241.77.3  ← 只做算力
+虚拟机 192.0.2.102  ← 平台在这里跑       算力服务器 198.51.100.3  ← 只做算力
 ├── ~/workspace/model-corpus/                └── /data/model_corpus/
 │   ├── _platform/   平台代码                      ├── nlp/ multi-modal/ audio/
 │   ├── _manifest/   清单与索引                    │   cv/ scientific-computing/
 │   ├── _probe/      配方 + 回收的探针结果          │   （模型权重，143GB）
 │   ├── _delivery/   53 个交付包                   └── _probe/probe.sh + npu_shim.py
 │   └── _tools/      运维脚本                          （探针执行体）
-└── 你直接访问 http://172.16.111.102:8090/
+└── 你直接访问 http://192.0.2.102:8090/
 ```
 
 - **代码与数据在虚拟机**：平台、清单、配方、交付包、坑库索引都在本机，读写快、可备份。
@@ -22,9 +22,9 @@
 | 变量 | 缺省 | 说明 |
 |---|---|---|
 | `CORPUS_ROOT` | `~/workspace/model-corpus` | 本机代码与数据根目录 |
-| `COMPUTE_SSH` | `root@61.241.77.3` | 算力服务器 |
+| `COMPUTE_SSH` | `root@198.51.100.3` | 算力服务器 |
 | `COMPUTE_PORT` | `31236` | 算力服务器 SSH 端口 |
-| `COMPUTE_KEY` | `~/.ssh/KeyPair-fae2027.pem` | SSH 私钥 |
+| `COMPUTE_KEY` | `~/.ssh/compute-key.pem` | SSH 私钥 |
 | `COMPUTE_ROOT` | `/data/model_corpus` | 算力服务器上的语料根目录（权重所在） |
 | `COMPUTE_CARD` | `7` | 用哪张 NPU 卡 |
 

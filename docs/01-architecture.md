@@ -4,14 +4,14 @@
 
 | 角色 | 现场实值 | 跑什么 | 边界 |
 |---|---|---|---|
-| 浏览器 | 内网任意 PC | 只连外壳 | 必须能到 `172.16.111.0/24` |
-| **通算机（落地机）** | `172.16.111.102` / `ubuntu-zg` | 外壳 + 两个平台后端 | 全部服务只监听本机回环，只有外壳对外 |
-| **算力服务器** | `61.241.77.3:31236` / `bms-fae` | 昇腾 910B ×8、模型权重、算子容器 | 没有 Web 服务，只被 SSH 派发 |
+| 浏览器 | 内网任意 PC | 只连外壳 | 必须能到 `192.0.2.0/24` |
+| **通算机（落地机）** | `192.0.2.102` / `ubuntu-zg` | 外壳 + 两个平台后端 | 全部服务只监听本机回环，只有外壳对外 |
+| **算力服务器** | `198.51.100.3:31236` / `bms-fae` | 昇腾 910B ×8、模型权重、算子容器 | 没有 Web 服务，只被 SSH 派发 |
 | 跳板机（运维用） | 公网入口 + 端口转发 | ssh / scp | 不是运行组件，不装任何服务 |
 
-> 现场真值：**通算机是 `172.16.111.102`，算力机是 `61.241.77.3:31236`**。
+> 现场真值：**通算机是 `192.0.2.102`，算力机是 `198.51.100.3:31236`**。
 > 换环境时这两个地址都要改，且**算力机上的两个数据根路径必须与通算机配置里写的完全一致**
-> （`/data/model_corpus`、`/data/lfx/op-agent`），因为容器挂载用的是同一路径字符串。
+> （`/data/model_corpus`、`/srv/toolchain/op-agent`），因为容器挂载用的是同一路径字符串。
 
 ## 2. 进程清单（一共 3 个服务，1 个端口对外）
 
@@ -80,7 +80,7 @@ WORKBENCH_MODEL_READONLY=0      置 1 → 模型侧所有非 GET 返回 503
 
 真正的安全边界只有两层，**都不强**：
 
-1. `WORKBENCH_ALLOWED_CIDRS` —— 来源网段（现场 `127.0.0.0/8,172.16.111.0/24`），不匹配返回 **403**
+1. `WORKBENCH_ALLOWED_CIDRS` —— 来源网段（现场 `127.0.0.0/8,192.0.2.0/24`），不匹配返回 **403**
 2. `WORKBENCH_ALLOWED_HOSTS` —— Host 头白名单（现场 `*`），不匹配返回 **400**
 
 > 实测教训：反代报 400 时先怀疑 Host 白名单，别去查 CIDR——CIDR 拒绝是 403，两者现象不同。
@@ -98,7 +98,7 @@ WORKBENCH_MODEL_READONLY=0      置 1 → 模型侧所有非 GET 返回 503
 | **调用 LLM** | 是，`deepseek-v4.1-flash-1017` | **否**（连 HTTP 客户端都没 import） |
 | "智能"来源 | LLM + 工具调用 + skills | 配方库 + 坑库关键词打分 + 远端真推理 |
 | 派发方式 | SSH 到算力机跑 `scripts/nm_test.sh` → docker 容器 | SSH 到算力机跑 `_probe/probe.sh` / `mk_image.sh` |
-| 独占机制 | `flock` 在算力机 `/data/lfx/op-agent/runs/.locks/` | 进程内 `_CARD_BUSY` 字典 + `npu-smi` 探空闲卡 |
+| 独占机制 | `flock` 在算力机 `/srv/toolchain/op-agent/runs/.locks/` | 进程内 `_CARD_BUSY` 字典 + `npu-smi` 探空闲卡 |
 
 ### 4.1 算子平台的 agent 链路
 
@@ -199,7 +199,7 @@ dsh 版本有个坑：`dsh` 是指向 `studio-dsh-launch.sh` 的软链，脚本�
 ## 5. 算力机侧布局
 
 ```
-/data/lfx/op-agent/                    ← 算子平台用
+/srv/toolchain/op-agent/                    ← 算子平台用
   runs/<run-id>/{run.sh,lockrun.sh,out/,ws/}
   runs/.locks/dev<N>.lock              ← ★ 跨进程共享锁，绝不能删/替换
   op-agent-console-20261101 -> ...     ← 软链，容器内与宿主同路径
@@ -226,7 +226,7 @@ dsh 版本有个坑：`dsh` 是指向 `studio-dsh-launch.sh` 的软链，脚本�
 
 | 平台 | 独占机制 | 在哪个命名空间 |
 |---|---|---|
-| 算子平台 | `flock` on `/data/lfx/op-agent/runs/.locks/dev<N>.lock` | **跨进程、跨平台**（算力机文件系统） |
+| 算子平台 | `flock` on `/srv/toolchain/op-agent/runs/.locks/dev<N>.lock` | **跨进程、跨平台**（算力机文件系统） |
 | 模型平台 | `_CARD_BUSY` 集合 + `npu-smi` 探空闲 | **仅进程内** |
 
 → **两个平台之间没有互斥**。极端情况下算子平台锁住卡 4，模型平台在同一毫秒扫到 4 空闲，

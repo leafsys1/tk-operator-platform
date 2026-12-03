@@ -51,7 +51,12 @@ def list_deliveries(task_id: int, db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("/deliveries/{run_id}/download")
-def download_delivery(run_id: int, db: Session = Depends(get_db)) -> FileResponse:
+def download_delivery(
+    run_id: int,
+    db: Session = Depends(get_db, scope="function"),
+) -> FileResponse:
+    # `scope="function"` releases the database connection before FileResponse
+    # starts streaming the zip to the browser.
     try:
         _run, path = delivery.delivery_zip_path(db, run_id)
     except delivery.DeliveryError as e:

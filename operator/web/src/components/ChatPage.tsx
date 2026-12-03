@@ -1348,10 +1348,18 @@ export default function ChatPage({
           )}
           {connNote && (
             <div
-              className="mb-2 rounded-[8px] px-2 py-1 text-[10px]"
+              className="mb-2 flex flex-wrap items-center gap-2 rounded-[8px] px-2 py-1 text-[10px]"
               style={{ color: "var(--warn)", border: "1px solid var(--warn)", background: "var(--panel-2)" }}
             >
-              {connNote}
+              <span>{connNote}</span>
+              {jobId != null && activeId != null && (
+                <button
+                  className="btn btn-sm ml-auto whitespace-nowrap"
+                  onClick={() => void attachRunning(activeId, jobId)}
+                >
+                  重新连接
+                </button>
+              )}
             </div>
           )}
           {note && (

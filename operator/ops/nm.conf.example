@@ -5,8 +5,8 @@
 OPX_SSH=${OPX_SSH:-tk36}
 # 非 22 端口时填（页面登记的 user@host:port 会被拆出来注入这里）
 OPX_SSH_PORT=${OPX_SSH_PORT:-}
-OPX_SSH_KEY=${OPX_SSH_KEY:-"$HOME/work/pem/KeyPair-fae2027.pem"}
-OPX_REMOTE_ROOT=${OPX_REMOTE_ROOT:-/data/lfx/op-agent/runs}
+OPX_SSH_KEY=${OPX_SSH_KEY:-"$HOME/work/pem/compute-key.pem"}
+OPX_REMOTE_ROOT=${OPX_REMOTE_ROOT:-/srv/toolchain/op-agent/runs}
 OPX_WORKSPACE=${OPX_WORKSPACE:-"$HOME/Projects/personal/op-agent/workspaces/cann-ops"}
 
 # 算子开发镜像：lfx-op-dev-910b:torch210-cann910（torch 2.10.0 + torch_npu 2.10.0.post4）

@@ -1,0 +1,8 @@
+services:
+  web:
+    ports: !reset []
+    network_mode: host
+    environment:
+      TOOLCHAIN_LISTEN: 0.0.0.0
+      TOOLCHAIN_LISTEN_PORT: ${TOOLCHAIN_HTTP_PORT:-18080}
+      TOOLCHAIN_ALLOWED_CIDRS: ${TOOLCHAIN_ALLOWED_CIDRS:-127.0.0.0/8}

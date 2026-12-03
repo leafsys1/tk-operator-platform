@@ -163,7 +163,7 @@ git show HEAD:shell/gateway.py | sha256sum
 | 操作 | 为什么 |
 |---|---|
 | `pkill -f gateway` / `pkill -f app.py` | 命令本身会匹配到自己，可能自杀或误杀别人的进程；用 `systemctl` |
-| 删/替换 `/data/lfx/op-agent/runs/.locks/*.lock` | 别的事件的锁；删了等于放开互斥，会让两个任务抢同一张卡 |
+| 删/替换 `/srv/toolchain/op-agent/runs/.locks/*.lock` | 别的事件的锁；删了等于放开互斥，会让两个任务抢同一张卡 |
 | 任务超时前手工 kill 容器 | 会丢掉交付包；让平台自己走完降级流程 |
 | 直接 `cp` 正在写的 SQLite | 会拿到未提交的 WAL；用 `.backup` |
 | 在别人的容器/进程上重启或清理 | 只报告，不动。卡 0–3 常驻他人的 VLLM |

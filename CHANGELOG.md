@@ -5,6 +5,13 @@
 
 ---
 
+## v1.0.1 — 2026-12-03 — Docker 版与两套 dsh 工作台
+
+- 增加统一 Docker Compose 部署、管理员与普通用户账号、分别配置的模型供应商，以及共享设备 License。无有效授权时可用设备为 0。
+- 增加批量 SSH 资源登记、多跳连接、卡范围选择和多机设备派发。保留两个只读历史工作台。
+- 支持昇腾与沐曦设备映射。两套 dsh 工作台在沐曦单设备完成真机功能验收，双机多卡在隔离环境验证。
+- 更新公开部署示例，历史文档中的现场地址与目录均已改为示例值。
+
 ## v0.1.6 — 2026-11-04 — 详情弹窗的 Agent 记录标明来源
 
 **问题**：回放任务的详情弹窗里，路线写着「复现包回放 · 不调用 Agent」，
@@ -253,7 +260,7 @@
 - 算子平台后端 `op-agent-console 0.1.0`（FastAPI，143 个 .py）
 - 算子平台前端 `op-agent-web 0.1.0`（React + Vite，dist 已入库）
 - agent 运行时 `@deepseek-ai/dsh 0.2.0-rc.2`（Node ≥ 24.2）
-- 算子平台 LLM `deepseek-v4.1-flash-1017` @ `https://tokens.tiankuan.com/v1`
+- 算子平台 LLM `deepseek-v4.1-flash-1017` @ `https://gateway.example.com/v1`
 - 模型平台 `_platform/app.py` 1432 行（纯 stdlib，**无 LLM**）
 - 外壳 `gateway.py` 24.5KB（纯 stdlib）
 - 依赖锁 `deploy/requirements.lock.txt`（34 项精确版本）
@@ -310,7 +317,7 @@
 
 顺带把 `.gitignore` 里的运行数据目录改成前导 `/` 锚定，避免误伤 `operator/workspaces`。
 
-**验证**（在 172.16.111.102 上，从 GitHub 拉一份干净副本跑）：
+**验证**（在 192.0.2.102 上，从 GitHub 拉一份干净副本跑）：
 `shell` 42 passed + 3 subtests；`operator/backend` 571 collected、rc=0；`model-platform/app.py` 1432 行 AST 通过。
 
 ### v0.1.0 第二轮修正：部署脚本改端口的逻辑其实是坏的

@@ -2,10 +2,10 @@
 # 正例对照：同一容器/同一二进制，ASCEND_RT_VISIBLE_DEVICES=4 应成功并输出正确结果。
 set -u
 IMG=lfx-op-dev-910b:torch210-cann910
-WS=/data/lfx/op-agent-console-20261101/app/workspaces/cann-ops
+WS=/srv/toolchain/op-agent-console-20261101/app/workspaces/cann-ops
 NAME=tk-devprobe-ok-$(date +%s)
-SECCOMP=/data/lfx/op-agent-console-20261101/config/docker-18.09-default.json
-exec 9>/data/lfx/op-agent/runs/.locks/dev4.lock
+SECCOMP=/srv/toolchain/op-agent-console-20261101/config/docker-18.09-default.json
+exec 9>/srv/toolchain/op-agent/runs/.locks/dev4.lock
 if ! flock -n 9; then echo "LOCK_BUSY_STOP"; exit 3; fi
 echo "LOCK_ACQUIRED dev4"
 cleanup(){ docker rm -f "$NAME" >/dev/null 2>&1 || true; exec 9>&-; echo CLEANED; }

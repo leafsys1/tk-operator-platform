@@ -1,13 +1,13 @@
 from playwright.sync_api import sync_playwright
 
-BASE = 'http://172.16.111.102:18080'
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
-OUT = '/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench'
+BASE = 'http://192.0.2.102:18080'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+OUT = '/home/operator/.hermes/workspace/tk-unified-workbench'
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     page = browser.new_page(viewport={'width': 1440, 'height': 900})
     errors, bad = [], []
     page.on('pageerror', lambda e: errors.append('shell:' + str(e)))

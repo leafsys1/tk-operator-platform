@@ -3,9 +3,9 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-CHROME = '/home/fn-ubuntu/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
-BASE = 'http://172.16.111.102:18080'
-OUT = '/home/fn-ubuntu/.hermes/workspace/tk-unified-workbench'
+CHROME = '/home/operator/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
+BASE = 'http://192.0.2.102:18080'
+OUT = '/home/operator/.hermes/workspace/tk-unified-workbench'
 TITLE = '统一入口真机流程验证 20261103'
 OP = 'bid_elementwise_sub_20261101'
 PROMPT = ('我要验证向量减法（elementwise sub）算子在 910B 上的完整流程。'
@@ -15,7 +15,7 @@ PROMPT = ('我要验证向量减法（elementwise sub）算子在 910B 上的完
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, executable_path=CHROME,
         args=['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server',
-              '--host-resolver-rules=MAP 172.16.111.102 127.0.0.1'])
+              '--host-resolver-rules=MAP 192.0.2.102 127.0.0.1'])
     page = b.new_page(viewport={'width': 1600, 'height': 1000})
     errs = []
     page.on('pageerror', lambda e: errs.append(str(e)))

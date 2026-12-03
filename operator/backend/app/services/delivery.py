@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..models import Artifact, Project, Run, Task, TaskDocument, TaskVersion
+from ..models import Artifact, Project, Run, StageEvent, Task, TaskDocument, TaskVersion
 from . import exec_actions, gate, versions
 
 DELIVERY_ACTION = "delivery"
@@ -317,7 +317,16 @@ def package(db: Session, task: Task) -> dict:
                     sha256=_sha256_file(manifest_path), size_bytes=manifest_path.stat().st_size))
     # 历史任务可能早于 task_versions 表；交付不能只产 zip 而不留下版本冻结记录。
     cur = versions.ensure_current_for_delivery(db, task)
+    # 规格定版时实现代码和最终用例通常尚未落齐；交付成功时以已经通过门禁的
+    # 当前身份冻结版本，否则阶段看板会把有效交付误判为“交付未完成”。
+    cur.code_snapshot_sha256 = ev.get("expected_snapshot_sha256")
+    cur.suite_ref = ev.get("current_suite_ref")
+    cur.evidence_scope = versions.EVIDENCE_SCOPE
     cur.delivered_at = datetime.now(timezone.utc)
+    if task.stage != "交付":
+        db.add(StageEvent(task_id=task.id, from_stage=task.stage, to_stage="交付",
+                          actor="delivery", reason=f"交付包 {zip_name} 已生成并通过门禁"))
+        task.stage = "交付"
     db.commit()
     db.refresh(run)
     return {

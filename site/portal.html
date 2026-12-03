@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>天宽科技 · 算力调优工具链</title>
+  <link rel="icon" href="/brand/tanku.png">
+  <link rel="stylesheet" href="/workbench.css">
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img src="/brand/tanku.png" alt="天宽科技"><span>算力调优工具链</span></div>
+    <div id="account" class="account" hidden><span id="account-name"></span><button type="button" id="logout">退出</button></div>
+  </header>
+  <main id="main">
+    <section id="login" class="login panel" hidden>
+      <h1>登录工具链</h1>
+      <form id="login-form">
+        <label>账号<input name="name" autocomplete="username" required></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="primary">登录</button>
+        <p class="status" role="status"></p>
+      </form>
+    </section>
+    <div id="workspace" class="workspace" hidden>
+      <nav class="rail" id="nav" aria-label="工作台">
+        <button data-view="model">模型适配</button>
+        <button data-view="operator">算子开发调优</button>
+        <button data-view="hosts" data-admin>算力资源池</button>
+        <button data-view="providers" data-admin>模型供应商</button>
+        <button data-view="users" data-admin>账号管理</button>
+        <button data-view="license" data-admin>License</button>
+      </nav>
+      <section id="view" aria-live="off"></section>
+    </div>
+  </main>
+</body>
+</html>
