@@ -14,6 +14,10 @@ class RemoteError(RuntimeError):
     pass
 
 
+class ContainerStartError(RemoteError):
+    pass
+
+
 class Fingerprint(paramiko.MissingHostKeyPolicy):
     def __init__(self, expected, *, enroll=False):
         self.expected = expected
@@ -160,7 +164,7 @@ class Remote:
         if not image:
             raise RemoteError("远程容器需要已校验的本地镜像 ID")
         number_list = ",".join(str(card) for card in cards)
-        args = ["docker", "run", "--detach", "--rm", "--init",
+        args = ["docker", "run", "--detach", "--rm",
                 "--name", self.name, "--label", "io.tiankuan.toolchain.remote=1",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                 "--network", runtime["network"], "--pids-limit", "1024", "--shm-size", "1g",
@@ -201,7 +205,7 @@ class Remote:
         )
         rc, output = self.command(["bash", "-c", start], timeout=45)
         if rc:
-            raise RemoteError(f"远程容器启动失败（退出码 {rc}）\n{output[-2000:]}")
+            raise ContainerStartError(f"远程容器启动失败（退出码 {rc}）\n{output[-2000:]}")
         for _ in range(15):
             rc, output = self.command(["docker", "logs", self.name], timeout=5)
             if rc == 0 and "TK_NPU_LEASE_READY" in output:

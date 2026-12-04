@@ -37,7 +37,7 @@ COPY --chmod=0755 container/compute /usr/local/bin/compute
 RUN chmod -R a+rX /opt/toolchain/control
 ARG TOOLCHAIN_REVISION
 LABEL org.opencontainers.image.source="https://github.com/leafsys1/tk-operator-platform" \
-      org.opencontainers.image.version="1.1.12" \
+      org.opencontainers.image.version="1.1.13" \
       org.opencontainers.image.revision="${TOOLCHAIN_REVISION}"
 EXPOSE 18080
 CMD ["python", "-m", "control.web"]

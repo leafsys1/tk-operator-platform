@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import environments, reproduction, store, usage
-from .remote import Remote, RemoteError
+from .remote import ContainerStartError, Remote, RemoteError
 
 WORK = Path("/work")
 OUTPUT = Path("/job/output")
@@ -158,13 +158,7 @@ class Job:
             self.touched.add(remote.rank)
             store.atomic_json(OUTPUT / "touched.json", sorted(self.touched))
         try:
-            ttl = max(30, self.config["deadline"] - int(time.time()) + 30)
             recipe = self.config.get("recipe") or {}
-            info = environments.resolve(remote, self.config["task"], self.config["tool"],
-                                        self.config.get("image_catalog", {}),
-                                        preferred_image=recipe.get("image"))
-            self.environments[remote.rank] = info
-            self.announce(remote, f"环境 {info['architecture']} · {info['accelerator']} · {info['tag']} · {info['image']}")
             subject = self.config.get("subject", "")
             if self.config["tool"] == "model" and re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", subject):
                 base = Path(self.config["models_root"])
@@ -181,11 +175,26 @@ class Job:
                         if rc == 0 and resolved.is_relative_to(root.strip()) and resolved != Path(root.strip()):
                             remote.node["runtime"]["source"] = str(resolved)
                             break
-            info["source"] = remote.node["runtime"].get("source", "")
-            info["cards"] = remote.node["cards"]
-            remote.prepare(ttl)
-            self.announce(remote, f"已分配卡 {remote.node['cards']}，工作目录 {remote.workspace}")
-            return True
+            images = environments.choices(remote, self.config["task"], self.config["tool"],
+                                          self.config.get("image_catalog", {}), preferred_image=recipe.get("image"))
+            for info in images:
+                if CANCEL.is_set() or time.time() >= self.config["deadline"]:
+                    return False
+                remote.node["runtime"]["image"] = info["image"]
+                info["source"] = remote.node["runtime"].get("source", "")
+                info["cards"] = remote.node["cards"]
+                self.announce(remote, f"环境 {info['architecture']} · {info['accelerator']} · {info['tag']} · {info['image']}")
+                try:
+                    remote.prepare(max(30, self.config["deadline"] - int(time.time()) + 30))
+                except ContainerStartError as exc:
+                    self.announce(remote, str(exc))
+                    if not remote.cleanup():
+                        raise RemoteError("镜像切换前无法确认远程容器已释放") from exc
+                    continue
+                self.environments[remote.rank] = info
+                self.announce(remote, f"已分配卡 {remote.node['cards']}，工作目录 {remote.workspace}")
+                return True
+            raise RemoteError("所有可用的本地及预配置镜像均未能启动任务")
         except (OSError, ValueError, RemoteError) as exc:
             self.announce(remote, str(exc))
             return False

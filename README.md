@@ -10,10 +10,10 @@
 
 ## Docker 部署
 
-以下命令部署 Docker Hub 发布的 1.1.12 镜像（`linux/amd64`）。控制台主机需要 Docker Engine 和 Docker Compose，算力主机需要 Docker 及对应的 CANN 或 MACA 镜像。
+以下命令部署 Docker Hub 发布的 1.1.13 镜像（`linux/amd64`）。控制台主机需要 Docker Engine 和 Docker Compose，算力主机需要 Docker 及对应的 CANN 或 MACA 镜像。
 
 ```bash
-git clone --branch v1.1.12 https://github.com/leafsys1/tk-operator-platform.git
+git clone --branch v1.1.13 https://github.com/leafsys1/tk-operator-platform.git
 cd tk-operator-platform
 
 sudo install -d -m 0700 state secrets

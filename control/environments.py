@@ -2,7 +2,7 @@
 import re
 
 
-def resolve(remote, task, tool, catalog, preferred_image=None):
+def choices(remote, task, tool, catalog, preferred_image=None):
     def output(argv, timeout=20):
         rc, text = remote.command(argv, timeout=timeout)
         if rc:
@@ -30,21 +30,25 @@ def resolve(remote, task, tool, catalog, preferred_image=None):
     if not isinstance(approved, list):
         raise ValueError("镜像目录格式错误")
     pinned = [preferred_image] if preferred_image and re.fullmatch(r"sha256:[0-9a-f]{64}", preferred_image) else []
+    seen = set()
     for name in dict.fromkeys([*pinned, *candidates, *approved]):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,254}", name):
             continue
-        if name not in candidates and name not in pinned:
-            # A pull is allowed only from the deployment's explicit digest-pinned catalog.
-            if not re.search(r"@sha256:[0-9a-f]{64}$", name):
+        inspect = ["docker", "image", "inspect", "--format", "{{.Os}} {{.Architecture}} {{.Id}}", name]
+        rc, data = remote.command(inspect, timeout=15)
+        if rc and name in approved and re.search(r"@sha256:[0-9a-f]{64}$", name):
+            # A digest pins the registry artifact. The daemon chooses its native platform,
+            # then we check the platform before attempting to run it.
+            if remote.command(["docker", "pull", name], timeout=180)[0]:
                 continue
-            if remote.command(["docker", "pull", "--platform", "linux/" + platform, name], timeout=180)[0]:
-                continue
-        rc, data = remote.command(["docker", "image", "inspect", "--format",
-                                   "{{.Os}} {{.Architecture}} {{.Id}}", name], timeout=15)
+            rc, data = remote.command(inspect, timeout=15)
         parts = data.strip().split()
         if (not rc and len(parts) == 3 and parts[:2] == ["linux", platform]
                 and re.fullmatch(r"sha256:[0-9a-f]{64}", parts[2])
                 and (name not in pinned or name == parts[2])):
+            if parts[2] in seen:
+                continue
+            seen.add(parts[2])
             check = "command -v bash >/dev/null && command -v flock >/dev/null"
             if tool == "model":
                 check += " && python3 -c 'import importlib.util; assert importlib.util.find_spec(\"torch\")'"
@@ -52,6 +56,12 @@ def resolve(remote, task, tool, catalog, preferred_image=None):
                                "--security-opt", "no-new-privileges:true", "--entrypoint", "/bin/sh",
                                parts[2].removeprefix("sha256:"), "-c", check], timeout=30)[0]:
                 continue
-            runtime["image"] = parts[2]
-            return {"architecture": arch, "accelerator": vendor, "driver": version, "image": parts[2], "tag": name}
-    raise ValueError(f"{vendor}/{platform} 未找到匹配的本地镜像或已发布的兼容镜像")
+            yield {"architecture": arch, "accelerator": vendor, "driver": version, "image": parts[2], "tag": name}
+
+
+def resolve(remote, task, tool, catalog, preferred_image=None):
+    info = next(choices(remote, task, tool, catalog, preferred_image), None)
+    if info is None:
+        raise ValueError("未找到匹配的本地镜像或目录中可拉取的兼容镜像")
+    remote.node["runtime"]["image"] = info["image"]
+    return info

@@ -72,3 +72,36 @@ def test_historical_image_beats_generic_local_image_without_pull():
             return 0, ""
 
     assert environments.resolve(Host(), "model load", "model", {}, preferred_image=saved_image)["image"] == saved_image
+
+
+def test_missing_local_images_use_digest_pinned_catalog():
+    missing = "sha256:" + "a"*64
+    approved = "registry.example/approved/model@sha256:" + "b"*64
+    image_id = "sha256:" + "c"*64
+
+    class Host:
+        node = {"runtime": {}, "accelerator": "ascend"}
+        pulled = False
+
+        def command(self, argv, timeout):
+            if argv == ["uname", "-m"]:
+                return 0, "aarch64"
+            if argv == ["npu-smi", "info", "-l"]:
+                return 0, "NPU Name: fixture"
+            if argv[:3] == ["docker", "image", "ls"]:
+                return 0, ""
+            if argv[:3] == ["docker", "image", "inspect"]:
+                assert argv[-1] in (missing, approved)
+                if argv[-1] == approved and self.pulled:
+                    return 0, f"linux arm64 {image_id}"
+                return 1, "No such image"
+            if argv[:2] == ["docker", "pull"]:
+                assert argv == ["docker", "pull", approved]
+                self.pulled = True
+                return 0, ""
+            assert argv[:2] == ["docker", "run"]
+            assert image_id.removeprefix("sha256:") in argv
+            return 0, ""
+
+    chosen = environments.resolve(Host(), "model load", "model", {"ascend/arm64/model": [approved]}, missing)
+    assert chosen["image"] == image_id
