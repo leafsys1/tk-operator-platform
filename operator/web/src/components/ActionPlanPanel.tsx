@@ -55,6 +55,7 @@ export default function ActionPlanPanel({
   evidenceRevision,
   onDone,
   onOpenChat,
+  readOnly = false,
 }: {
   taskId: number;
   opName?: string | null;
@@ -62,6 +63,7 @@ export default function ActionPlanPanel({
   gates?: TaskGates | null;
   evidenceRevision?: string;
   onDone?: () => void;
+  readOnly?: boolean;
   /** 跳到任务「对话」分区并预填一段信息（开发 / AI 审查用）。 */
   onOpenChat?: (text: string) => void;
 }) {
@@ -122,7 +124,14 @@ export default function ActionPlanPanel({
   };
 
   /** ⑦ 交付：POST /deliveries；409 时展示后端 detail + codes（缺项），并刷新门禁缺项。 */
+  function managedStep(step: string) {
+    window.dispatchEvent(new CustomEvent("workbench-action", {detail: {
+      tool: "operator", action: "new", seed: opName || "算子任务",
+      instruction: `基于算子任务 #${taskId} 的规格执行「${step}」，按工作流验证并归档证据。`,
+    }}));
+  }
   const startDelivery = async () => {
+    if (readOnly) { managedStep("交付"); return; }
     setDelivering(true);
     setDeliveryErr(null);
     setDeliveryCodes([]);
@@ -165,6 +174,7 @@ export default function ActionPlanPanel({
   }, [job?.log]);
 
   const compute = async (action: string) => {
+    if (readOnly) { managedStep(action); return; }
     setBusy(action);
     setPlan(null);
     setErr(null);
@@ -281,14 +291,14 @@ export default function ActionPlanPanel({
       <div className="flex items-center gap-2 px-4 py-3" style={{ borderBottom: "1px solid var(--border)" }}>
         <h2 className="m-0 text-xs font-semibold">执行七步（开发、验证与交付）</h2>
         <span className="ml-auto text-[11px]" style={{ color: "var(--fg-mute)" }}>
-          开发去「对话」；编译、冒烟、正确性、基准与采集先算 plan，再点「真执行」；开发完成前必须 build + smoke 通过
+          {readOnly ? "归档执行记录" : "开发去「对话」；编译、冒烟、正确性、基准与采集先算 plan，再点「真执行」；开发完成前必须 build + smoke 通过"}
         </span>
       </div>
       <div className="p-4">
         <div className="flex flex-wrap gap-2">
           <button
             className="btn"
-            onClick={() => onOpenChat?.(devPrompt())}
+            onClick={() => readOnly ? managedStep("开发") : onOpenChat?.(devPrompt())}
             title="去「对话」分区规划/开发（多轮确认也在那里）"
           >
             ① 开发
@@ -316,7 +326,7 @@ export default function ActionPlanPanel({
             </span>
           </button>
         </div>
-        {Object.keys(latest).length > 0 && onOpenChat && (
+        {!readOnly && Object.keys(latest).length > 0 && onOpenChat && (
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--fg-mute)" }}>
             <span>AI 审查（带上该步结果去「对话」）：</span>
             {ACTIONS.filter((a) => latest[a.key]).map((a) => (
@@ -507,12 +517,12 @@ export default function ActionPlanPanel({
                   门禁 {job.gate_verdict}
                 </span>
               )}
-              {job.running && (
+              {job.running && !readOnly && (
                 <button className="btn ml-auto" onClick={() => void cancel()}>
                   取消
                 </button>
               )}
-              {!job.running && job.run_id !== null && onOpenChat && (
+              {!readOnly && !job.running && job.run_id !== null && onOpenChat && (
                 <button
                   className="btn btn-sm ml-auto"
                   onClick={() => {

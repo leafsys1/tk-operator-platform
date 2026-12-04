@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python /opt/toolchain/cannbot_launcher.py "$@"

@@ -8,11 +8,11 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from . import store
+from . import store, usage
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 COOKIE = "tk_session"
@@ -29,6 +29,11 @@ class Input(BaseModel):
 class Login(Input):
     name: str = Field(min_length=2, max_length=64)
     password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class Setup(Input):
+    token: SecretStr = Field(min_length=1, max_length=256)
+    password: SecretStr = Field(min_length=12, max_length=256)
 
 
 class UserInput(Login):
@@ -96,12 +101,13 @@ class Runtime(Input):
 class HostInput(Input):
     id: str | None = Field(default=None, pattern=r"^[0-9a-f]{24}$")
     name: str = Field(min_length=1, max_length=80)
-    machine_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    machine_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     cards: str
     accelerator: Literal["ascend", "metax"] = "ascend"
     target: Hop
     jumps: list[Hop] = Field(default_factory=list, max_length=4)
-    runtimes: dict[Tool, Runtime] = Field(min_length=1, max_length=2)
+    runtimes: dict[Tool, Runtime] | None = Field(default=None, min_length=1, max_length=2)
+    tools: list[Tool] = Field(default_factory=lambda: ["model", "operator"], min_length=1, max_length=2)
 
 
 class Selection(Input):
@@ -110,6 +116,7 @@ class Selection(Input):
 
 
 class Submit(Input):
+    subject: str = Field(default="", max_length=512)
     tool: Tool
     task: str = Field(min_length=4, max_length=16000)
     nodes: list[Selection] = Field(min_length=1, max_length=32)
@@ -148,10 +155,8 @@ async def duplicate(request, exc):
     return JSONResponse({"detail": "名称、机器或卡已登记，或者资源正在使用"}, status_code=409)
 
 
-@app.post("/api/login")
-def login(payload: Login, request: Request, response: Response):
-    key = payload.name.casefold()
-    now = int(time.time())
+def limit_login_attempts(name, now):
+    key = name.casefold()
     with LOGIN_LOCK:
         if len(ATTEMPTS) >= 2048:
             for k in list(ATTEMPTS):
@@ -163,23 +168,89 @@ def login(payload: Login, request: Request, response: Response):
         if len(entries) >= 8:
             raise HTTPException(429, "登录尝试过多，请稍后重试")
         ATTEMPTS[key] = [*entries, now]
+
+
+def clear_login_attempts(name):
+    with LOGIN_LOCK:
+        ATTEMPTS.pop(name.casefold(), None)
+
+
+@app.post("/api/login")
+def login(payload: Login, request: Request, response: Response):
+    now = int(time.time())
+    limit_login_attempts(payload.name, now)
     with store.db() as c:
         row = c.execute("SELECT * FROM users WHERE name=?", (payload.name,)).fetchone()
     valid = store.valid_password(payload.password.get_secret_value(), row["password"] if row else DUMMY)
     if not (valid and row and row["enabled"]):
         raise HTTPException(401, "账号或密码错误")
-    with LOGIN_LOCK:
-        ATTEMPTS.pop(key, None)
     token = secrets.token_urlsafe(32)
     with store.db(True) as c:
         c.execute("DELETE FROM sessions WHERE expires<=?", (now,))
         current = c.execute("SELECT enabled,password FROM users WHERE name=?", (row["name"],)).fetchone()
-        if not current["enabled"] or current["password"] != row["password"]:
+        if current is None or not current["enabled"] or current["password"] != row["password"]:
             raise HTTPException(401, "请重新登录")
+        if store.legacy_setup_admin(c) == row["name"]:
+            raise HTTPException(403, "请先初始化管理员密码")
         c.execute("INSERT INTO sessions VALUES (?, ?, ?)", (store.token_digest(token), row["name"], now + store.SESSION_TTL))
+    clear_login_attempts(row["name"])
+    set_session_cookie(request, response, token)
+    return {"name": row["name"], "role": row["role"]}
+
+
+def set_session_cookie(request, response, token):
     response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/",
                         secure=request.headers.get("x-toolchain-scheme") == "https", max_age=store.SESSION_TTL)
-    return {"name": row["name"], "role": row["role"]}
+
+
+@app.get("/api/setup")
+def setup_status():
+    with store.db() as c:
+        legacy = store.legacy_setup_admin(c)
+        if legacy:
+            return {"required": True, "name": legacy, "legacy": True}
+        if store.needs_setup(c):
+            return {"required": True, "name": store.admin_name()}
+        return {"required": False}
+
+
+@app.post("/api/setup", status_code=201)
+def setup_admin(payload: Setup, request: Request, response: Response):
+    password = payload.password.get_secret_value()
+    presented = payload.token.get_secret_value()
+    now = int(time.time())
+    with store.db(True) as c:
+        legacy = store.legacy_setup_admin(c)
+        name = legacy or store.admin_name()
+        store.check_user(name, password)
+        if legacy:
+            limit_login_attempts(legacy, now)
+            account = c.execute("SELECT password FROM users WHERE role='admin' AND enabled=1 AND name=?",
+                                (legacy,)).fetchone()
+            if account is None or not store.valid_password(presented, account["password"]):
+                raise HTTPException(403, "原初始密码错误")
+            if secrets.compare_digest(password.encode(), presented.encode()):
+                raise ValueError("请设置与原初始密码不同的新密码")
+            c.execute("UPDATE users SET password=? WHERE name=?", (store.hash_password(password), legacy))
+            c.execute("DELETE FROM sessions WHERE username=?", (legacy,))
+        else:
+            if not store.needs_setup(c):
+                raise store.Conflict("管理员已初始化，请登录")
+            try:
+                expected = store.setup_token_path().read_bytes().strip()
+            except FileNotFoundError:
+                raise HTTPException(503, "部署实例尚未生成初始化码") from None
+            if not expected or not secrets.compare_digest(expected, presented.encode()):
+                raise HTTPException(403, "初始化码错误")
+            c.execute("INSERT INTO users VALUES (?, 'admin', ?, 1)", (name, store.hash_password(password)))
+        store.finish_setup(c)
+        token = secrets.token_urlsafe(32)
+        c.execute("INSERT INTO sessions VALUES (?, ?, ?)",
+                  (store.token_digest(token), name, now + store.SESSION_TTL))
+    store.setup_token_path().unlink(missing_ok=True)
+    clear_login_attempts(name)
+    set_session_cookie(request, response, token)
+    return {"name": name, "role": "admin"}
 
 
 @app.get("/api/session")
@@ -229,6 +300,8 @@ def edit_user(name: str, payload: UserUpdate, who=Depends(admin)):
         c.execute("UPDATE users SET enabled=?, password=? WHERE name=?", (enabled, credential or row["password"], name))
         if credential or not enabled:
             c.execute("DELETE FROM sessions WHERE username=?", (name,))
+            if store.legacy_setup_admin(c) == name:
+                store.finish_setup(c)
     return {"ok": True}
 
 
@@ -282,23 +355,59 @@ def list_hosts(who=Depends(admin)):
 def resources(tool: Tool, who=Depends(client)):
     with store.db() as c:
         details = store.license_info(c)
-        hosts = []
-        if details["state"] == "licensed" and details["available"]:
-            leased = {}
-            for row in c.execute("SELECT host_id, card FROM leases"):
-                leased.setdefault(row["host_id"], set()).add(row["card"])
-            for row in c.execute("SELECT id,name,config FROM hosts ORDER BY name"):
-                cfg = json.loads(row["config"])
-                cards = sorted(set(cfg["cards"]) - leased.get(row["id"], set()))
-                if tool in cfg["runtimes"] and cards:
-                    hosts.append({"id": row["id"], "name": row["name"], "cards": cards})
-        return {k: details[k] for k in ("state", "npu_limit", "available", "in_use")} | {"hosts": hosts}
+        hosts, inventory = [], []
+        leased = {}
+        for row in c.execute("SELECT host_id, card FROM leases"):
+            leased.setdefault(row["host_id"], set()).add(row["card"])
+        for row in c.execute("SELECT id,name,config FROM hosts ORDER BY name"):
+            cfg = json.loads(row["config"])
+            if tool not in cfg["runtimes"]:
+                continue
+            eligible = sorted(set(cfg["cards"]) - leased.get(row["id"], set()))
+            item = {"id": row["id"], "name": row["name"]}
+            inventory.append(item | {"cards": cfg["cards"], "free": eligible})
+            if details["available"] and eligible:
+                hosts.append(item | {"cards": eligible})
+        return {k: details[k] for k in ("state", "npu_limit", "available", "in_use")} | {
+            "hosts": hosts, "inventory": inventory}
+
+
+@app.get("/api/usage")
+def platform_usage(who=Depends(admin)):
+    with store.db() as c:
+        rows = list(c.execute("SELECT id,tool FROM jobs WHERE kind IN ('run','cleanup')"))
+    return usage.summarize(rows, store.JOBS, store.STATE / "model-corpus" / "_delivery")
+
+
+def discover_host(host):
+    from .remote import Remote, RemoteError
+    chain, credentials = zip(*(hop.parts() for hop in [*host.jumps, host.target]))
+    remote = Remote({"target": chain[-1], "jumps": chain[:-1], "credentials": credentials}, "probe", 0, 1, "/tmp")
+    try:
+        remote.connect()
+        rc, identity = remote.command(["cat", "/etc/machine-id"], timeout=10)
+        if rc or not re.fullmatch(r"[0-9a-f]{32}", identity.strip()):
+            raise ValueError("无法读取目标机标识")
+        rc, _ = remote.command(["test", "-c", "/dev/mxcd"], timeout=10)
+        vendor = "metax" if rc == 0 else "ascend"
+        rc, devices = remote.command(["mx-smi", "-L"] if vendor == "metax" else
+                                     ["sh", "-c", "ls /dev/davinci[0-9]*"], timeout=12)
+        pattern = r"GPU#(\d+)" if vendor == "metax" else r"/dev/davinci(\d+)"
+        available = {int(n) for n in re.findall(pattern, devices)}
+        if rc or not set(store.parse_cards(host.cards)) <= available:
+            raise ValueError("设备清单中未找到所选卡范围")
+        return host.model_copy(update={"machine_id": identity.strip(), "accelerator": vendor})
+    except RemoteError as exc:
+        raise ValueError(str(exc)) from exc
+    finally:
+        remote.close()
 
 
 @app.put("/api/hosts")
 def save_hosts(payload: list[HostInput], who=Depends(admin)):
     if not 1 <= len(payload) <= 32:
         raise ValueError("每批须有 1–32 台主机")
+    payload = [discover_host(h) if h.machine_id is None else h for h in payload]
     result = []
     with store.db(True) as c:
         for host in payload:
@@ -319,8 +428,11 @@ def save_hosts(payload: list[HostInput], who=Depends(admin)):
                 config, secret = hop.parts(saved_auth.get(identity))
                 chain.append(config)
                 credentials.append(secret)
+            runtimes = ({k: v.model_dump() for k, v in host.runtimes.items()} if host.runtimes else
+                        {tool: old_cfg.get("runtimes", {}).get(tool, {"image": "", "source": "", "network": "bridge"})
+                         for tool in host.tools})
             config = {"cards": store.parse_cards(host.cards), "target": chain[-1], "jumps": chain[:-1],
-                      "runtimes": {k: v.model_dump() for k, v in host.runtimes.items()},
+                      "runtimes": runtimes,
                       "accelerator": host.accelerator}
             targets = (json.loads(r[0])["target"] for r in c.execute("SELECT config FROM hosts WHERE id<>?", (host_id,)))
             if any(old["host_key"] == config["target"]["host_key"] for old in targets):
@@ -340,7 +452,7 @@ def delete_host(host_id: str, who=Depends(admin)):
     return Response(status_code=204)
 
 
-def enqueue(c, who, tool, task, kind, selections):
+def enqueue(c, who, tool, task, kind, selections, subject=""):
     job = secrets.token_hex(16)
     now = int(time.time())
     nodes, allocation = [], []
@@ -374,10 +486,10 @@ def enqueue(c, who, tool, task, kind, selections):
     if c.execute("SELECT count(*) FROM jobs WHERE username=? AND status IN ('queued','running','cancelling')",
                  (who["name"],)).fetchone()[0] >= 8:
         raise store.Conflict("该账号已有 8 个待处理任务")
-    secret = store.encrypt(c, {"nodes": nodes, "provider": provider})
-    c.execute("""INSERT INTO jobs (id,username,tool,kind,task,allocation,secret,status,created,deadline)
-                 VALUES (?,?,?,?,?,?,?,'queued',?,?)""",
-              (job, who["name"], tool, kind, task, store.encode(allocation), secret, now, deadline))
+    secret = store.encrypt(c, {"nodes": nodes, "provider": provider, "subject": subject.strip(), "allow_archive": who["role"] == "admin"})
+    c.execute("""INSERT INTO jobs (id,username,tool,kind,task,allocation,secret,status,created,deadline,subject)
+                 VALUES (?,?,?,?,?,?,?,'queued',?,?,?)""",
+              (job, who["name"], tool, kind, task, store.encode(allocation), secret, now, deadline, subject.strip()))
     for host in allocation:
         c.executemany("INSERT INTO leases VALUES (?, ?, ?)",
                       [(host["id"], card, job) for card in host["cards"]])
@@ -389,7 +501,7 @@ def submit(payload: Submit, who=Depends(client)):
     if len(payload.task.strip()) < 4:
         raise ValueError("请填写任务")
     with store.db(True) as c:
-        return enqueue(c, who, payload.tool, payload.task.strip(), "run", payload.nodes)
+        return enqueue(c, who, payload.tool, payload.task.strip(), "run", payload.nodes, payload.subject)
 
 
 @app.post("/api/probe", status_code=202)
@@ -410,7 +522,7 @@ def visible_jobs(c, who, job_id=None, tool=None):
     if tool:
         where.append("tool=?")
         params.append(tool)
-    columns = "id, username, tool, kind, task, allocation, status, created, deadline, message"
+    columns = "id, username, tool, kind, subject, task, allocation, status, created, deadline, message"
     rows = c.execute(f"SELECT {columns} FROM jobs WHERE {' AND '.join(where)} ORDER BY created DESC LIMIT 100", params)
     return [{k: row[k] for k in row.keys() if k != "allocation"} | {"nodes": json.loads(row["allocation"])} for row in rows]
 
@@ -419,6 +531,27 @@ def visible_jobs(c, who, job_id=None, tool=None):
 def jobs(tool: Tool | None = None, who=Depends(client)):
     with store.db() as c:
         return visible_jobs(c, who, tool=tool)
+
+
+@app.get("/api/packages")
+def packages(tool: Tool, who=Depends(client)):
+    with store.db() as c:
+        rows = c.execute("""SELECT p.job_id,p.subject,p.size,j.created FROM packages p
+            JOIN jobs j ON p.job_id=j.id WHERE j.status='succeeded' AND j.tool=?
+            AND (?='admin' OR j.username=?) ORDER BY j.created DESC""", (tool, who["role"], who["name"]))
+        return [dict(row) for row in rows]
+
+
+@app.get("/api/jobs/{job_id}/package")
+def package(job_id: str, who=Depends(client)):
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise HTTPException(404, "任务不存在")
+    with store.db() as c:
+        rows = visible_jobs(c, who, job_id)
+    path = store.JOBS / job_id / "output" / "reproduction.zip"
+    if not rows or rows[0]["status"] != "succeeded" or not path.is_file():
+        raise HTTPException(404, "暂无已验证复现包")
+    return FileResponse(path, filename=f"reproduction-{job_id}.zip")
 
 
 @app.get("/api/jobs/{job_id}")
@@ -436,7 +569,7 @@ def job(job_id: str, who=Depends(client)):
             log = file.read(96 * 1024).decode("utf-8", errors="replace")
     except FileNotFoundError:
         log = ""
-    return rows[0] | {"log": log}
+    return rows[0] | {"log": log, "has_package": rows[0]["status"] == "succeeded" and (output.parent / "reproduction.zip").is_file()}
 
 
 @app.post("/api/jobs/{job_id}/cancel")

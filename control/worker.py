@@ -1,6 +1,8 @@
 import http.client
 import json
 import os
+import re
+import shutil
 import selectors
 import signal
 import socketserver
@@ -12,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import store
+from . import environments, reproduction, store, usage
 from .remote import Remote, RemoteError
 
 WORK = Path("/work")
@@ -64,6 +66,7 @@ class ProviderProxy(BaseHTTPRequestHandler):
             self.send_error(429)
             return
         upstream = None
+        meter = None
         try:
             length = int(self.headers.get("Content-Length", 0))
             if not 0 < length <= 4 * 1024 * 1024:
@@ -90,20 +93,30 @@ class ProviderProxy(BaseHTTPRequestHandler):
             elif provider["key"]:
                 headers["Authorization"] = "Bearer " + provider["key"]
             query = "?" + request.query if request.query else ""
+            if not anthropic and payload.get("stream") and isinstance(payload.get("stream_options", {}), dict):
+                payload.setdefault("stream_options", {}).setdefault("include_usage", True)
+                body = json.dumps(payload).encode()
+            self.server.ledger.update(calls=1)
             upstream.request("POST", path + allowed + query, body, headers)
             response = upstream.getresponse()
             if not 200 <= response.status < 300:
-                self.send_error(response.status, "模型供应商请求失败")
+                self.send_error(response.status, "Upstream provider request failed")
                 return
+            meter = usage.ResponseUsage("text/event-stream" in response.getheader("Content-Type", ""))
             self.send_response(response.status)
             self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
             self.end_headers()
             while data := response.read1(65536):
+                meter.feed(data)
                 self.wfile.write(data)
                 self.wfile.flush()
         except (ValueError, AttributeError, http.client.HTTPException, OSError):
             self.close_connection = True
         finally:
+            if meter is not None:
+                meter.line()
+                self.server.ledger.update(tokens_in=meter.input or 0, tokens_out=meter.output or 0,
+                                          reported=int(meter.input is not None and meter.output is not None))
             if upstream:
                 upstream.close()
             self.server.requests.release()
@@ -116,6 +129,7 @@ class Job:
         self.performed = set()
         self.marker_lock = threading.Lock()
         self.touched = set()
+        self.environments = {}
         self.remotes = [
             Remote(node, config["id"], rank, len(config["nodes"]), config["remote_root"])
             for rank, node in enumerate(config["nodes"])
@@ -133,7 +147,7 @@ class Job:
             remote.connect()
             self.announce(remote, "SSH 已连接，机器标识匹配\n" + remote.check())
             return True
-        except (OSError, RemoteError) as exc:
+        except (OSError, ValueError, RemoteError) as exc:
             self.announce(remote, str(exc))
             return False
 
@@ -145,10 +159,31 @@ class Job:
             store.atomic_json(OUTPUT / "touched.json", sorted(self.touched))
         try:
             ttl = max(30, self.config["deadline"] - int(time.time()) + 30)
+            info = environments.resolve(remote, self.config["task"], self.config["tool"], self.config.get("image_catalog", {}))
+            self.environments[remote.rank] = info
+            self.announce(remote, f"环境 {info['architecture']} · {info['accelerator']} · {info['tag']} · {info['image']}")
+            subject = self.config.get("subject", "")
+            if self.config["tool"] == "model" and re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", subject):
+                base = Path(self.config["models_root"])
+                safe_name = subject.replace("/", "__")
+                candidates = [base / subject, base / safe_name]
+                category = (self.config.get("recipe") or {}).get("category") or ""
+                if re.fullmatch(r"[a-zA-Z0-9_-]+", category):
+                    candidates.append(base / category / safe_name)
+                rc, root = remote.command(["realpath", "-e", str(base)], timeout=8)
+                if rc == 0 and root.strip().startswith("/"):
+                    for directory in candidates:
+                        rc, path = remote.command(["realpath", "-e", str(directory)], timeout=8)
+                        resolved = Path(path.strip())
+                        if rc == 0 and resolved.is_relative_to(root.strip()) and resolved != Path(root.strip()):
+                            remote.node["runtime"]["source"] = str(resolved)
+                            break
+            info["source"] = remote.node["runtime"].get("source", "")
+            info["cards"] = remote.node["cards"]
             remote.prepare(ttl)
             self.announce(remote, f"已分配卡 {remote.node['cards']}，工作目录 {remote.workspace}")
             return True
-        except (OSError, RemoteError) as exc:
+        except (OSError, ValueError, RemoteError) as exc:
             self.announce(remote, str(exc))
             return False
 
@@ -204,11 +239,28 @@ class Job:
             return "failed", "至少一台机器无法启动指定卡的容器"
         if CANCEL.is_set():
             return "cancelled", "任务已取消"
+        environments_used = [self.environments[i] for i in range(len(self.remotes))]
+        recipe = self.config.get("recipe")
+        if recipe and (recipe.get("source") == "historical" or recipe.get("environments") == environments_used):
+            try:
+                for remote in self.remotes:
+                    self.announce(remote, reproduction.replay(remote, recipe, self.config["deadline"], CANCEL))
+                if recipe.get("task", self.config["task"]) == self.config["task"]:
+                    reproduction.save(OUTPUT, recipe | {"key": self.config["recipe_key"], "source": "verified",
+                                                        "task": self.config["task"], "environments": environments_used})
+                    return "succeeded", "复现脚本在已分配资源上验证通过"
+                self.log.write("历史基线已复现，Agent 继续验证本次任务要求\n")
+            except (ValueError, RemoteError, OSError) as exc:
+                self.config["replay_error"] = str(exc)[-2400:]
+                self.log.write("复现失败，转入 Agent 适配：" + self.config["replay_error"] + "\n")
+        if self.config.get("subject"):
+            self.log.write("启动 Agent 工作流，要求提交可独立复验的脚本包\n")
         with Broker(str(WORK / "compute.sock"), Compute) as broker, ThreadingHTTPServer(
             ("127.0.0.1", 0), ProviderProxy
         ) as proxy:
             broker.dispatch = self.dispatch
             (WORK / "compute.sock").chmod(0o666)
+            proxy.ledger = self.log.ledger
             proxy.provider = self.config["provider"]
             proxy.requests = threading.BoundedSemaphore(4)
             for server in (broker, proxy):
@@ -224,7 +276,27 @@ class Job:
             return "failed", f"dsh 退出码 {code}"
         if len(self.performed) != len(self.remotes):
             return "incomplete", "dsh 已结束，部分选中节点没有成功的远程命令记录"
+        if self.config.get("recipe_key"):
+            files = reproduction.collect(agent_home(self.config) / "delivery")
+            if not files:
+                return "incomplete", "Agent 尚未生成可独立运行的 reproduce.sh"
+            recipe = {"key": self.config["recipe_key"], "subject": self.config["subject"], "source": "verified",
+                      "environments": environments_used, "task": self.config["task"], "files": files, "job_id": self.config["id"]}
+            for remote in self.remotes:
+                if CANCEL.is_set() or time.time() >= self.config["deadline"]:
+                    return "cancelled", "复验前任务已取消或到期"
+                if not remote.cleanup():
+                    return "cleanup-required", "无法确认原容器已释放"
+                remote.workspace += "-verification"
+                remote.prepare(max(30, int(self.config["deadline"] - time.time() + 30)))
+                self.announce(remote, reproduction.replay(remote, recipe, self.config["deadline"], CANCEL))
+            reproduction.save(OUTPUT, recipe)
+            return "succeeded", "复验通过，已归档可下载的复现包"
         return "succeeded", "dsh 已结束，全部选中节点有成功的远程命令记录"
+
+
+def agent_home(config):
+    return WORK / "workspaces/operator" if config["tool"] == "operator" else WORK / "agent"
 
 
 def run_agent(config, port, log):
@@ -252,8 +324,43 @@ def run_agent(config, port, log):
 用户任务：
 {config['task']}
 """
-    home = WORK / "agent"
-    home.mkdir(exist_ok=True)
+    home = agent_home(config)
+    home.mkdir(parents=True, exist_ok=True)
+    home.parent.chmod(0o755)
+    if config.get("recipe_key"):
+        if config.get("replay_error"):
+            prompt += "\n先诊断历史复现失败的证据：" + config["replay_error"]
+        prompt += "\n在本地工作目录 delivery/ 写出自包含的 reproduce.sh、依赖脚本和操作说明，使用 chmod 755 delivery 和 chmod 644 delivery/* 以供独立复核。平台会在每个分配的远程容器新目录内独立执行 bash reproduce.sh，成功才归档。使用真实测试与明确断言。"
+    skill_root = Path("/workflow")
+    if config["tool"] == "operator" and config.get("subject") and not skill_root.is_dir():
+        raise ValueError("本实例尚未安装算子工作流资源，请部署原算子 Skill 包")
+    if config["tool"] == "operator" and skill_root.is_dir():
+        dot = home / ".dsh"
+        dot.mkdir(exist_ok=True)
+        (dot / "skills").symlink_to(skill_root / ".dsh/skills", target_is_directory=True)
+        shutil.copytree(skill_root / ".dsh/agents", dot / "agents")
+        (dot / "agents").chmod(0o755)
+        runtime_dir = WORK / "backend/.runtime"
+        runtime_dir.mkdir(parents=True)
+        runtime_dir.parent.chmod(0o755)
+        runtime_dir.chmod(0o755)
+        (runtime_dir / "dsh-llm.patch.yml").symlink_to(patch)
+        os.chown(dot, UID, UID)
+        (home / "AGENTS.md").symlink_to(skill_root / "AGENTS.md")
+        (home / ".cannbot").mkdir()
+        (home / ".cannbot" / "dependencies").symlink_to(skill_root / ".cannbot/dependencies", target_is_directory=True)
+        os.chown(home / ".cannbot", UID, UID)
+        prompt += "\n读取项目 AGENTS.md，并按 ops-direct-invoke 和 workflow-orchestrator Skill 的原步骤执行。计算必须通过 compute 在分配的设备执行。"
+    if config.get("recipe"):
+        previous = home / "previous-delivery"
+        previous.mkdir()
+        import base64
+        for name, encoded in config["recipe"]["files"].items():
+            path = previous / name
+            path.write_bytes(base64.b64decode(encoded))
+            path.chmod(0o444)
+        previous.chmod(0o555)
+        prompt += "\n可以从 previous-delivery/ 检查并修复已记录的复现入口。"
     home.chmod(0o711)
     os.chown(home, UID, UID)
     env = {
@@ -261,6 +368,7 @@ def run_agent(config, port, log):
         "DSH_HOME": str(home / ".dsh"), "TMPDIR": str(home), "TOOLCHAIN_PROXY_TOKEN": "local",
         "DSH_PERMISSION_MODE": "danger-full-access", "DSH_TELEMETRY_DISABLED": "1",
     }
+    env.update(OPX_REPO_ROOT=str(WORK), OPX_WORKSPACE_ROOT=str(home))
     command = ["dsh", "--profile", "headless", "--patch", str(patch), "--json", "-"]
     log.write("[dsh] 已开始执行\n")
     prompt_path = WORK / "prompt.txt"
@@ -291,6 +399,8 @@ def main():
         signal.signal(sig, lambda *_: CANCEL.set())
     config = json.loads(Path("/job/input.json").read_text())
     log = Log()
+    if config["kind"] == "run":
+        log.ledger = usage.Ledger(OUTPUT / "usage.json")
     job = Job(config, log)
     status, message = "failed", "执行失败"
     try:

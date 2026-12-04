@@ -80,10 +80,10 @@ export default function StagePanel({
     <>
       <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px]">
         <span style={{ color: "var(--fg-dim)" }}>
-          共 {board?.total ?? 0} 个正式任务
+          {board ? `共 ${board.total} 个正式任务` : busy ? "正在读取阶段看板…" : "暂无统计"}
           {board && board.out_of_sync.length > 0 && ` · 存值与证据不一致 ${board.out_of_sync.length} 个`}
         </span>
-        <button className="btn btn-sm" onClick={() => void load()} disabled={busy}>{busy ? "…" : "刷新"}</button>
+        <button className="btn btn-sm" onClick={() => void load()} disabled={busy}>{busy ? "读取中" : "刷新"}</button>
         <label className="ml-auto flex items-center gap-1" style={{ color: "var(--fg-mute)" }}>
           <input type="checkbox" checked={includeDrafts} onChange={(e) => setIncludeDrafts(e.target.checked)} />
           含草稿
@@ -110,7 +110,7 @@ export default function StagePanel({
               </div>
               <div className="flex flex-1 flex-col gap-2 p-2">
                 {col.tasks.length === 0 && (
-                  <div className="px-1 py-2 text-[11px]" style={{ color: "var(--fg-mute)" }}>—</div>
+                  <div className="px-1 py-2 text-[11px]" style={{ color: "var(--fg-mute)" }}>暂无此阶段任务</div>
                 )}
                 {visibleTasks.map((v) => (
                 <div key={v.task_id} className="rounded-md p-3" style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}>

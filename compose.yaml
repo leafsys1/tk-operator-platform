@@ -1,6 +1,6 @@
 services:
   web:
-    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.0.1}
+    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.7}
     build:
       context: .
       dockerfile: container/Dockerfile
@@ -13,7 +13,6 @@ services:
       TOOLCHAIN_HTTPS_HOSTS: ${TOOLCHAIN_HTTPS_HOSTS:-}
       TOOLCHAIN_LICENSE_PUBLIC_KEY: /run/credentials/license-public.pem
       TOOLCHAIN_ADMIN_USER: ${TOOLCHAIN_ADMIN_USER:-admin}
-      TOOLCHAIN_ADMIN_PASSWORD_FILE: /run/credentials/admin-password
       TOOLCHAIN_JOB_TTL: ${TOOLCHAIN_JOB_TTL:-3600}
     volumes:
       - "${TOOLCHAIN_HOST_STATE:?set an absolute TOOLCHAIN_HOST_STATE}:/state"
@@ -27,7 +26,7 @@ services:
       timeout: 5s
       retries: 5
   runner:
-    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.0.1}
+    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.7}
     command: [python, -m, control.runner]
     restart: unless-stopped
     init: true
@@ -37,12 +36,15 @@ services:
     network_mode: none
     environment:
       TOOLCHAIN_HOST_STATE: ${TOOLCHAIN_HOST_STATE:?set an absolute TOOLCHAIN_HOST_STATE}
-      TOOLCHAIN_IMAGE: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.0.1}
+      TOOLCHAIN_IMAGE: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.7}
       TOOLCHAIN_REMOTE_ROOT: ${TOOLCHAIN_REMOTE_ROOT:-/data/toolchain/jobs}
+      TOOLCHAIN_MODEL_ROOT: ${TOOLCHAIN_MODEL_ROOT:-/data/toolchain/models}
+      TOOLCHAIN_IMAGE_CATALOG: ${TOOLCHAIN_IMAGE_CATALOG:-}
       TOOLCHAIN_WORKERS: ${TOOLCHAIN_WORKERS:-2}
       TOOLCHAIN_LICENSE_PUBLIC_KEY: /run/credentials/license-public.pem
     volumes:
       - "${TOOLCHAIN_HOST_STATE}:/state"
+      - "${TOOLCHAIN_LEGACY_DATA:-./legacy-data}:/legacy-data:ro"
       - "./secrets:/run/credentials:ro"
       - "/var/run/docker.sock:/var/run/docker.sock"
     cap_drop: [ALL]

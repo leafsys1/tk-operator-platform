@@ -1,31 +1,21 @@
-"use strict";
+import {taskComposer} from "./task-composer.js";
+import {badge, button, collection, dateText, drawer, node, panel, statusLabel, table} from "./workspace-ui.js";
 
 const byId = id => document.getElementById(id);
 const view = byId("view");
-const tools = {model: "模型适配", operator: "算子开发调优"};
-const labels = {
-  queued: "排队中", running: "执行中", cancelling: "正在取消", cancelled: "已取消",
-  succeeded: "执行结束", failed: "失败", incomplete: "部分节点缺少执行记录", "cleanup-required": "待清理",
+const tools = {model: "模型适配", operator: "算子任务"};
+const management = new Set(["hosts", "providers", "usage", "users", "license"]);
+const modules = new Map();
+let activeModule;
+const embeddedHost = byId("product-views");
+const destinations = {
+  model: {overview: "overview", create: "create", records:"records", migrate: "migrate", tasks: "tasks", corpus: "corpus", deliveries: "deliverables"},
+  operator: {create:"create", records:"records", overview: "tasks", tasks: "tasks", stages: "stages", tests: "tests", cases: "library", usage: "usage"},
 };
 let account;
-let screen = "model";
+let pendingSetup;
 let cycle = 0;
 let monitor;
-let focusedJob;
-
-function node(tag, text, className) {
-  const element = document.createElement(tag);
-  if (text !== undefined) element.textContent = text;
-  if (className) element.className = className;
-  return element;
-}
-
-function button(text, handler, className) {
-  const element = node("button", text, className);
-  element.type = "button";
-  element.addEventListener("click", handler);
-  return element;
-}
 
 function field(label, name, options = {}) {
   const wrapper = node("label", label);
@@ -43,12 +33,6 @@ function field(label, name, options = {}) {
   if (options.value !== undefined) input.value = options.value;
   wrapper.append(input);
   return wrapper;
-}
-
-function panel(title) {
-  const element = node("section", undefined, "panel");
-  element.append(node("h2", title));
-  return element;
 }
 
 function status(element, message, error = false) {
@@ -93,191 +77,515 @@ async function api(path, method = "GET", body) {
   let payload;
   try { payload = await result.json(); }
   catch { throw new Error("服务返回 HTTP " + result.status); }
-  if (!result.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "操作失败");
+  if (!result.ok) {
+    const error = new Error(typeof payload.detail === "string" ? payload.detail : "操作失败");
+    error.status = result.status;
+    throw error;
+  }
   return payload;
 }
 
-function loginView() {
+function loginView(setup, other = false) {
+  account = null;
+  pendingSetup = setup;
+  cycle++;
   clearInterval(monitor);
-  byId("login").hidden = false;
+  byId("entry-status").hidden = true;
+  byId("setup").hidden = other || !setup?.required;
+  byId("login").hidden = !other && Boolean(setup?.required);
   byId("workspace").hidden = true;
+  byId("page-context").hidden = true;
+  byId("page-actions").replaceChildren();
   byId("account").hidden = true;
+  byId("login-back-setup").hidden = !setup?.legacy;
+  if (setup?.required) {
+    byId("setup-admin").textContent = setup.name;
+    byId("setup-credential-label").textContent = setup.legacy ? "原初始密码" : "一次性初始化码";
+    const token = byId("setup-form").elements.token;
+    token.type = setup.legacy ? "password" : "text";
+    token.autocomplete = setup.legacy ? "current-password" : "one-time-code";
+    byId("setup-token-help").hidden = Boolean(setup.legacy);
+    byId("setup-other-login").hidden = !setup.legacy;
+  }
   view.replaceChildren();
+  closeWorkspaceDialog();
+  embeddedHost.replaceChildren();
+  for (const entry of modules.values()) entry.controller?.dispose();
+  modules.clear();
+}
+
+byId("setup-other-login").addEventListener("click", () => loginView(pendingSetup, true));
+byId("login-back-setup").addEventListener("click", () => loginView(pendingSetup));
+
+
+function requestedRoute() {
+  const [name, tab = "overview"] = location.hash.slice(1).split("/");
+  if (name === "operator" && tab === "usage") return account.role === "admin" ? ["usage","overview"] : ["operator","overview"];
+  if (name === "model" && tab === "migrate") return ["model","create"];
+  if (Object.hasOwn(tools, name)) return [name, Object.hasOwn(destinations[name], tab) ? tab : "overview"];
+  if (account.role === "admin" && management.has(name)) return [name, "overview"];
+  return ["model", "overview"];
 }
 
 function workspace(who) {
   account = who;
+  byId("entry-status").hidden = true;
+  byId("setup").hidden = true;
   byId("login").hidden = true;
   byId("workspace").hidden = false;
   byId("account").hidden = false;
-  byId("account-name").textContent = who.name + (who.role === "admin" ? " · 管理员" : "");
+  byId("avatar").textContent = Array.from(who.name)[0].toUpperCase();
+  byId("account-name").replaceChildren(node("strong", who.name), node("small", who.role === "admin" ? "管理员" : "用户"));
   for (const item of byId("nav").querySelectorAll("[data-admin]")) item.hidden = who.role !== "admin";
-  openView("model");
+  buildNavigation();
+  openView(...requestedRoute());
 }
 
-byId("login-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const feedback = form.querySelector(".status");
-  const submit = form.querySelector("button");
-  submit.disabled = true;
-  try {
-    const who = await api("login", "POST", Object.fromEntries(new FormData(form)));
-    form.reset();
-    status(feedback, "");
-    workspace(who);
-  } catch (error) {
-    status(feedback, error.message, true);
-  } finally {
-    submit.disabled = false;
-  }
-});
+for (const mode of ["login", "setup"]) {
+  byId(mode + "-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const feedback = form.querySelector(".status");
+    const submit = form.querySelector("button");
+    submit.disabled = true;
+    try {
+      const data = Object.fromEntries(new FormData(form));
+      if (mode === "setup") {
+        if (data.password !== data.confirm) throw new Error("两次输入的密码不一致");
+        delete data.confirm;
+      }
+      const who = await api(mode, "POST", data);
+      form.reset();
+      status(feedback, "");
+      workspace(who);
+    } catch (error) {
+      if (mode === "setup" && error.status === 409) loginView();
+      else status(feedback, error.message, true);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
 byId("logout").addEventListener("click", async () => {
   try { await api("logout", "POST"); }
-  catch (error) { window.alert(error.message); return; }
-  loginView();
+  catch (error) {
+    if (error.status !== 401) { window.alert(error.message); return; }
+  }
+  void begin();
 });
 byId("nav").addEventListener("click", event => {
   const next = event.target.closest("button")?.dataset.view;
-  if (next) openView(next);
+  if (next) openView(next, event.target.closest("button").dataset.section || "overview");
+});
+window.addEventListener("hashchange", () => {
+  if (account) openView(...requestedRoute());
 });
 
-async function openView(next) {
+const updateHeaderHeight = () => {
+  const top = document.querySelector(".topbar");
+  document.documentElement.style.setProperty("--toolchain-header-height", top.offsetHeight + "px");
+};
+new ResizeObserver(updateHeaderHeight).observe(document.querySelector(".topbar"));
+
+function closeWorkspaceDialog() {
+  const current = byId("workspace").querySelector(":scope > .workspace-flyout");
+  if (current) current.close();
+}
+
+function workspaceDialog(title) {
+  closeWorkspaceDialog();
+  const overlay = drawer(byId("workspace"), title);
+  overlay.dialog.classList.add("workspace-flyout");
+  overlay.dialog.addEventListener("close", () => overlay.dialog.remove(), {once: true});
+  overlay.dialog.showModal();
+  return overlay;
+}
+
+const sections = {
+  model: {overview:"任务总览", create:"新建任务", records:"执行记录", tasks:"迁移看板", corpus:"模型语料库", deliveries:"交付产物"},
+  operator: {overview:"任务总览", create:"新建任务", records:"执行记录", stages:"阶段看板", tests:"测试管理", cases:"案例库"},
+  management: {hosts:"算力资源池", providers:"模型供应商", usage:"调用消耗", users:"账号管理", license:"License 授权"},
+};
+byId("nav-toggle").addEventListener("click", () => {
+  const open = byId("workspace").toggleAttribute("data-nav-open");
+  if (open) byId("nav").querySelector('[aria-current="page"]')?.focus();
+  byId("nav-toggle").setAttribute("aria-expanded", String(open));
+});
+byId("sidebar").addEventListener("keydown", event => {
+  if (event.key === "Escape" && byId("workspace").hasAttribute("data-nav-open")) {
+    byId("nav-toggle").click();
+    byId("nav-toggle").focus();
+  }
+});
+document.addEventListener("focusin", event => {
+  const workspace = byId("workspace");
+  if (workspace.hasAttribute("data-nav-open") && !byId("sidebar").contains(event.target) && event.target !== byId("nav-toggle")) {
+    workspace.removeAttribute("data-nav-open");
+    byId("nav-toggle").setAttribute("aria-expanded", "false");
+  }
+});
+function buildNavigation() {
+  const nav = byId("nav");
+  nav.replaceChildren();
+  for (const [group, title] of [["model","模型适配"],["operator","算子任务"],["management","平台管理"]]) {
+    if (group === "management" && account.role !== "admin") continue;
+    nav.append(node("div", title, "nav-group"));
+    for (const [key, label] of Object.entries(sections[group])) {
+      if (group !== "management" && account.role !== "admin" && !["overview","create","records"].includes(key)) continue;
+      const item = node("button");
+      const icons = {
+        overview: group === "model" ? "grid" : "code", create:"plus", records:"activity", tasks:"activity", corpus:"layers",
+        deliveries:"box", stages:"grid", tests:"check", cases:"layers", usage:"activity", hosts:"layers",
+        providers:"zap", users:"grid", license:"check",
+      };
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("aria-hidden", "true");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      const use = document.createElementNS(icon.namespaceURI, "use");
+      use.setAttribute("href", "#shell-i-" + icons[key]);
+      icon.append(use);
+      item.append(icon, node("span", label));
+      item.type = "button";
+      item.dataset.view = group === "management" ? key : group;
+      item.dataset.section = group === "management" ? "overview" : key;
+      nav.append(item);
+    }
+  }
+}
+
+async function mountModelModule(host) {
+  const [html, css, module] = await Promise.all([
+    fetch("/model/ui-template").then(r => {if (!r.ok) throw Error("模型资料读取失败"); return r.text();}),
+    fetch("/model/static/app.css").then(r => r.text()), import("/model/static/workspace.js"),
+  ]);
+  const root = host.attachShadow({mode:"open"});
+  const template = new DOMParser().parseFromString(html, "text/html");
+  template.body.querySelectorAll("script").forEach(script => script.remove());
+  const style = node("style");
+  style.textContent = css.replace(/:root/g, ":host") + `
+    :host{--sans:var(--ui-font);--brand:var(--lavender);--brand-dark:var(--lavender-strong);--brand-faint:var(--lavender-wash);
+      --ink:var(--type-ink);--page:var(--canvas);--line:var(--hairline);--line2:#dcd6e9;
+      --surface2:#fbfaff;--surface3:#f1eef9;--nav:#ece7fa;--blue:var(--lavender);font:var(--text-body)/1.45 var(--ui-font);color:var(--ink)}
+    .sidebar,.topbar,.footer,.overlay,.skip-link,.eyebrow{display:none!important}
+    .layout{display:block;min-height:0}.main-wrap{display:block;margin:0;width:100%}.content{padding:0;max-width:none;margin:0}
+    .page-heading,.section-heading{display:none}
+    .catalog-filters #model-category-count{color:var(--muted);font-size:var(--text-label)}
+    #tasks>.toolbar{padding:0;margin-bottom:10px;border:0;gap:8px;justify-content:flex-start}
+    #task-refresh{margin-left:auto}
+    #tasks>.panel{padding:12px;border-radius:12px}
+    .board-card-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+    .board-card-heading h2{margin:0;font:650 17px/1.4 var(--ui-font)}
+    .board-card-heading .toolbar-meta{font-weight:400;color:var(--type-muted)}
+    #tasks .tbl-scroll{max-height:calc(100dvh - 225px);min-height:120px;scrollbar-gutter:stable}
+    .task-table th{position:sticky;top:0;z-index:1}
+    #tasks .catalog-summary{padding:8px 4px 0}
+    #tasks .td-action{border:1px solid var(--hairline);border-radius:7px;padding:4px 8px;color:var(--type-ink);background:white;line-height:1.35}
+    #task-tabs{background:white;border:1px solid var(--hairline);border-radius:7px;gap:2px;padding:2px}
+    #task-tabs .tab{font-size:14px;padding:4px 10px;border-radius:5px}
+    #task-query{max-width:330px;min-width:170px;flex:1;border:1px solid #d9d5e9;border-radius:7px;background:white;padding:6px 10px;font:inherit}
+    @media(max-width:850px){#task-query{max-width:none}#tasks .tbl-scroll{max-height:65dvh}}
+    #migrate{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)}
+    #exec .job-panel{height:100%}
+    @media(max-width:1080px){#migrate{grid-template-columns:minmax(0,1fr)}}
+    .tbl-scroll,.panel,#exec{min-width:0}
+    :host{--muted:var(--type-muted);--ink-soft:#534c65}.subtext,.mono{font-variant-numeric:tabular-nums}
+    @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}.panel,.stat{border:1px solid var(--hairline);border-radius:14px;box-shadow:var(--card-shadow)}
+    .cards{gap:10px;margin-bottom:12px}.stat{padding:12px 15px}.stat:first-child{background:linear-gradient(130deg,#f1ecff,#fff 88%)}
+    .stat strong{margin:3px 0;font-size:26px;letter-spacing:-.025em;color:var(--type-ink)}
+    .stat-icon,.step-number,.pipe-step.done .step-number{background:var(--lavender-wash);color:var(--lavender-strong)}
+    .stat-icon{width:24px;height:24px;border-radius:7px}.stat .mini-line{margin-top:7px;height:3px;background:#ede9f6}.stat .mini-line span{background:var(--lavender)}
+    .model-input-wrap,.pipe-step{background:#fcfbff;border-color:var(--hairline)}
+    .btn.primary,.pipe-step.active .step-number{background:var(--lavender);color:white}.live-tag{background:#f2eefb;color:var(--lavender-strong);border-color:var(--hairline)}
+    .task-table th,.catalog-table th,.deliv-table th{background:#f8f6fc;color:var(--type-muted);font-size:var(--text-control);padding:9px 12px}
+    .task-table td,.catalog-table td,.deliv-table td{font-size:var(--text-body);padding:6px 12px}
+    .model-cell strong,.taxonomy-top strong{font-size:var(--text-body);font-weight:600;line-height:1.35}
+    .model-cell small{display:block;font-size:var(--text-meta);line-height:1.35;margin-top:1px}
+    .mono,.taxonomy-top,.stat-top,.pipe-step b,.dl-btn,.dl-btn.ghost,.td-action{font-size:var(--text-label)}
+    td.mono,.taxonomy-top{color:var(--ink-soft)}
+    .task-table{table-layout:fixed;min-width:800px}
+    .task-table th,.task-table td{text-align:left;padding-inline:14px}
+    .task-table th{font-weight:600;background:#f3f1f8;color:var(--type-muted)}
+    .task-table th:nth-child(2){width:16%}.task-table th:nth-child(3){width:18%}
+    .task-table th:nth-child(4){width:17%}.task-table td{line-height:1.35;padding-block:9px}
+    .board-identity{display:grid;gap:3px;min-width:0}
+    .board-name,.board-id{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .board-name{justify-self:start;background:none;border:0;padding:0;color:var(--lavender-strong);
+      font:600 var(--text-control)/1.45 var(--ui-font);text-align:left}
+    .board-name:hover{text-decoration:underline}.board-name:focus-visible{outline:2px solid var(--lavender);outline-offset:1px}
+    .board-id{font:400 var(--text-meta)/1.45 var(--ui-font);color:var(--type-muted);font-variant-numeric:tabular-nums}
+    .board-phase{display:grid;justify-items:start;gap:2px;font-size:var(--text-label)}
+    .task-table .status-pill{font-weight:550;padding:3px 8px}.task-table .progress-track{width:min(55%,95px)}
+    .task-table .td-action{font-weight:550}.task-table tr.current{background:#f8f6fd}
+    .task-table td:last-child{white-space:nowrap}
+    .catalog-table td.mono{font-size:var(--text-control)}
+    .catalog-table td:nth-child(4){white-space:nowrap}
+    .catalog-table td:last-child{overflow-wrap:anywhere}
+    .category-badge,.split-badge,.status-pill,.taxonomy-note,.catalog-summary,.toolbar-meta,
+    .stat small,.pipe-step span,.pipe-bottom,.logbar,.logbox,.job-meta,.subtext,.pager,.pager button,
+    .verdict,.deliv-docs,.deliver-row .dl-info span{font-size:var(--text-meta)}
+    .category-badge{color:#435f53}.status-pill.success{color:#196843}
+    .catalog-search input,.toolbar-select,.tab,.btn{font-size:var(--text-control)}
+    .taxonomy{margin-bottom:12px}.taxonomy-item{padding:9px 12px}
+    .taxonomy-note{margin-top:3px}.taxonomy-item .bar{margin-top:8px}
+    .panel-pad{padding:15px 17px}.panel-head{margin-bottom:8px}
+    .section-grid{gap:12px;align-items:start}
+    .pipe-list{margin:6px 0 12px;gap:6px}.pipe-step{padding:6px 8px}
+    .pipeline-panel .pipe-list{flex:0 0 auto}.pipe-bottom{padding:8px 10px}
+    .toolbar,.catalog-topbar{padding:8px 12px}.toolbar .btn{padding:4px 10px;min-height:30px}
+    @media(max-width:720px){.stat{padding:10px}.cards{gap:7px}.stat strong{font-size:23px}
+      .btn,.tab,.pager button,.td-action{min-height:44px}.toolbar .btn{min-height:44px}}
+  `;
+  root.append(style, ...Array.from(template.body.childNodes));
+  // Move working controls into their own data toolbars before the model pages are mounted.
+  const board = root.getElementById("tasks");
+  const filters = board.querySelector(".toolbar");
+  const card = board.querySelector(".panel");
+  card.before(filters);
+  const cardHeading = node("header", undefined, "board-card-heading");
+  cardHeading.append(node("h2", "迁移任务"), board.querySelector(".toolbar-meta"));
+  card.prepend(cardHeading);
+  filters.append(root.getElementById("task-refresh"), button("＋ 新建任务", () => openView("model","create"), "btn primary"));
+  root.querySelector("#corpus .catalog-filters").prepend(root.getElementById("model-category-count"));
+  const controller = module.mountModel(root, handleAction);
+  root.addEventListener("click", event => {
+    const link = event.target.closest("a");
+    if (!link) return;
+    const href = link.getAttribute("href") || "";
+    if (href.startsWith("#")) {
+      event.preventDefault();
+      const section = {overview:"overview", migrate:"create", tasks:"tasks", corpus:"corpus", deliverables:"deliveries"}[href.slice(1)];
+      if (section) void openView("model", section);
+    } else if (link.target === "_blank" && new URL(link.href).pathname === "/model/api/artifact") {
+      event.preventDefault();
+      void showReport(link.href);
+    }
+  });
+  return controller;
+}
+
+async function showProduct(tool, tab, version) {
+  let entry = modules.get(tool);
+  if (!entry) {
+    const host = node("section", undefined, "module-surface");
+    host.dataset.module = tool;
+    embeddedHost.append(host);
+    entry = {host};
+    modules.set(tool, entry);
+    entry.ready = (tool === "model" ? mountModelModule(host) :
+      import("/operator/assets/workspace.js").then(m => m.mountOperator(host))).then(controller => {
+      if (!host.isConnected) controller.dispose();
+      entry.controller = controller;
+      return controller;
+    }).catch(error => { modules.delete(tool); host.remove(); throw error; });
+  }
+  for (const [key, item] of modules) item.host.hidden = key !== tool;
+  const controller = await entry.ready;
+  if (version === cycle) controller.navigate(destinations[tool][tab]);
+}
+
+async function openView(next, tab = "overview", job = null, draft = {}) {
+  closeWorkspaceDialog();
+  byId("workspace").removeAttribute("data-nav-open");
+  byId("nav-toggle").setAttribute("aria-expanded", "false");
   clearInterval(monitor);
+  modules.get("model")?.controller?.leave();
   const version = ++cycle;
-  screen = next;
-  focusedJob = undefined;
-  for (const tab of byId("nav").querySelectorAll("button")) {
-    if (tab.dataset.view === next) tab.setAttribute("aria-current", "page");
-    else tab.removeAttribute("aria-current");
+  const product = Object.hasOwn(tools, next);
+  const embedded = product && account.role === "admin" && !["create","records"].includes(tab);
+  const hash = "#" + next + (product ? "/" + tab : "");
+  if (location.hash !== hash) history.pushState(null, "", hash);
+  for (const button of byId("nav").querySelectorAll("button")) {
+    const active = button.dataset.view === next && (!product || button.dataset.section === tab);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  activeModule = product ? next : null;
+  document.querySelector(".workspace-content").scrollTop = 0;
+  byId("workspace").dataset.mode = "unified";
+  byId("page-context").hidden = false;
+  byId("path-group").textContent = product ? tools[next] : "平台管理";
+  byId("path-page").textContent = product ? sections[next][tab] || "任务" : sections.management[next];
+  const actions = byId("page-actions");
+  actions.replaceChildren();
+  if (embedded && (next === "model" && tab === "tasks" || next === "operator" && ["overview","tasks"].includes(tab))) {
+    actions.append(button("执行记录", () => openView(next, "records")));
+  } else if (product && ["overview","records","tasks"].includes(tab)) {
+    actions.append(button("新建任务", () => openView(next, "create"), "primary"));
+  }
+  embeddedHost.hidden = !embedded;
+  view.hidden = embedded;
+  if (embedded) {
+    view.replaceChildren();
+    try { await showProduct(next, tab, version); }
+    catch (error) {
+      if (version === cycle) { view.hidden = false; view.replaceChildren(node("p", error.message, "status error")); }
+    }
+    return;
   }
   view.replaceChildren(node("p", "加载中…", "muted"));
   try {
-    const page = next in tools ? await toolPage(next, version) : await adminPages[next]();
-    if (version === cycle) view.replaceChildren(page);
+    const adminActions = document.createDocumentFragment();
+    let page;
+    if (product && tab === "create") {
+      page = node("div");
+      page.append(createForm(next, draft));
+    } else {
+      page = product ? await toolPage(next, version, job) : await adminPages[next](adminActions);
+    }
+    if (version === cycle) {
+      actions.append(adminActions);
+      view.replaceChildren(page);
+    }
   } catch (error) {
     if (version === cycle) view.replaceChildren(node("p", error.message, "status error"));
   }
 }
 
-async function toolPage(tool, version) {
-  const allocation = await api("resources?tool=" + tool);
-  const hosts = allocation.hosts;
-  const page = node("div");
-  const heading = node("div", undefined, "toolbar tool-title");
-  heading.append(node("h1", tools[tool]));
-  if (account.role === "admin") {
-    const archive = node("a", "打开历史工作台");
-    archive.href = "/" + tool + "/";
-    archive.target = "_blank";
-    archive.rel = "noopener";
-    heading.append(archive);
-  }
-  page.append(heading);
-  const content = node("div", undefined, "split");
-  const launch = panel("提交 dsh 任务");
-  const form = node("form");
-  form.append(field("任务要求", "task", {
-    required: true, multiline: 6, placeholder: tool === "model" ?
-      "填写模型、目标框架、源码目录及需要验证的内容" : "填写算子、输入形状、正确性标准及性能目标",
-  }));
-  const picks = [];
-  const list = node("div", undefined, "list");
-  for (const host of hosts) {
-    const row = node("div", undefined, "row");
-    const check = node("input");
-    check.type = "checkbox";
-    const label = node("label", undefined, "check");
-    label.append(check, node("span", host.name));
-    const holder = field("卡范围", "", {value: host.cards.join(","), placeholder: "0-3,6"});
-    holder.classList.add("interval");
-    const cards = holder.querySelector("input");
-    cards.disabled = true;
-    check.addEventListener("change", () => { cards.disabled = !check.checked; });
-    row.append(label, holder);
-    list.append(row);
-    picks.push({host, check, cards});
-  }
-  form.append(node("h3", "执行算力"),
-    node("p", "共享授权 " + allocation.npu_limit + " 张 · 当前剩余 " + allocation.available + " 张", "muted"), list);
-  if (!hosts.length) {
-    const message = allocation.state === "licensed" ? "此工具暂无空闲算力。" : "请联系管理员导入有效 License。";
-    form.append(node("p", message, "muted"));
-  }
-  formSubmit(form, "提交任务", async (data, feedback) => {
-    const nodes = picks.filter(p => p.check.checked).map(p => ({host_id: p.host.id, cards: p.cards.value}));
-    if (!nodes.length) throw new Error("请至少选择一台算力");
-    const count = nodes.map(n => n.cards.split(",").reduce((total, part) => {
-      const [first, last = first] = part.split("-").map(Number);
-      return total + Math.max(0, last - first + 1);
-    }, 0)).reduce((total, n) => total + n, 0);
-    if (count > allocation.available) throw new Error("所选卡数超过页面显示的共享授权余额，请调整卡范围或刷新");
-    const job = await api("jobs", "POST", {tool, task: data.task, nodes});
-    focusedJob = job.id;
-    status(feedback, "任务已提交");
-    await refresh();
-  });
-  form.querySelector("button[type=submit],button:last-of-type").disabled = !hosts.length;
-  launch.append(form);
-  const history = panel("任务记录");
-  const historyList = node("div", undefined, "list");
-  history.append(historyList);
-  const detail = panel("执行日志");
-  detail.hidden = true;
-  const note = node("p", "", "muted");
-  const actions = node("div", undefined, "actions");
-  const output = node("pre");
-  const logStatus = node("p", "", "status");
-  detail.append(note, actions, logStatus, output);
-  content.append(launch, history);
-  page.append(content, detail);
+function createForm(tool, draft = {}) {
+  return taskComposer(tool, {...draft, api,
+    manage: account.role === "admin" ? next => openView(next) : null,
+    submitted: job => openView(tool, "records", job.id)});
+}
 
-  let inFlight = false;
-  let logActions = "";
-  async function refresh() {
-    if (inFlight || version !== cycle) return;
-    inFlight = true;
+async function showReport(href) {
+  const url = new URL(href, location.origin);
+  if (url.origin !== location.origin || url.pathname !== "/model/api/artifact") return;
+  const packageName = url.searchParams.get("package");
+  const file = url.searchParams.get("name");
+  if (!packageName || !file || !/\.(md|txt|json|csv|log)$/i.test(file)) return;
+  const overlay = workspaceDialog(file);
+  overlay.body.append(node("p", "正在读取报告…", "muted"));
+  try {
+    const response = await fetch(url, {cache: "no-store"});
+    if (!response.ok) throw new Error("读取报告失败（HTTP " + response.status + "）");
+    overlay.body.replaceChildren(node("pre", (await response.text()).slice(0, 256_000)));
+  } catch (error) {
+    overlay.body.replaceChildren(node("p", error.message, "status error"));
+  }
+}
+
+window.addEventListener("workbench-action", event => handleAction(event.detail));
+function handleAction(data) {
+  if (!account || !activeModule || data?.tool !== activeModule) return;
+  if (data.action === "navigate" && Object.hasOwn(sections[data.tool], data.section)) {
+    void openView(data.tool, data.section);
+  } else if (data.action === "new") {
+    const seed = typeof data.seed === "string" ? data.seed.slice(0, 600) :
+      Array.isArray(data.models) ? data.models.filter(model => typeof model === "string").slice(0, 50).join("、").slice(0, 3000) : "";
+    void openView(data.tool, "create", null, {seed, instruction: String(data.instruction || "").slice(0, 8000)});
+  } else if (data.action === "job" && /^[0-9a-f]{32}$/.test(data.id)) {
+    void openView(data.tool, "records", data.id);
+  } else if (data.action === "jobs") {
+    void openView(data.tool, "records");
+  } else if (data.action === "settings" && management.has(data.view)) {
+    void openView(data.view);
+  } else if (data.action === "preview" && typeof data.href === "string") {
+    void showReport(data.href);
+  }
+}
+
+async function toolPage(tool, version, initialJob) {
+  const page = node("div", undefined, "tool-page");
+  const details = drawer(page, "任务详情");
+  let selectedJob = null;
+  let detailSeq = 0;
+  let refresh = async () => {};
+  details.dialog.addEventListener("close", () => { selectedJob = null; detailSeq++; });
+
+  function showDetail(title) {
+    details.title(title);
+    details.body.replaceChildren(node("p", "加载中…", "muted"));
+    if (!details.dialog.open) details.dialog.showModal();
+    return details.body;
+  }
+
+  async function renderJob(id, title, initial = false) {
+    const seq = ++detailSeq;
+    const output = initial ? showDetail(title || "任务详情") : details.body;
+    try {
+      const job = await api("jobs/" + encodeURIComponent(id));
+      if (seq !== detailSeq || selectedJob !== id || !details.dialog.open) return;
+      if (!initial && output.dataset.state === job.status + job.log + job.message) return;
+      output.dataset.state = job.status + job.log + job.message;
+      const overview = panel("执行概况");
+      overview.append(badge(job.status), node("p", dateText(job.created) + " · " + job.id, "muted"),
+        node("p", job.task, "event-text"));
+      if (job.message) overview.append(node("p", job.message, "muted"));
+      const logs = panel("执行日志");
+      logs.append(node("pre", job.log || "等待执行输出"));
+      const actions = node("div", undefined, "actions");
+      for (const [eligible, text, verb] of [
+        [["queued", "running"].includes(job.status), "取消任务", "cancel"],
+        [job.status === "cleanup-required" && account.role === "admin", "重试远程清理", "cleanup"],
+      ]) if (eligible) {
+        actions.append(button(text, async () => {
+          try { await api("jobs/" + id + "/" + verb, "POST"); await refresh(); }
+          catch (error) { actions.append(node("p", error.message, "status error")); }
+        }));
+      }
+      if (job.has_package) {
+        const link = node("a", "下载已验证复现包", "download");
+        link.href = "/control/api/jobs/" + encodeURIComponent(id) + "/package";
+        link.download = "";
+        actions.append(link);
+      }
+      output.replaceChildren(overview, logs, actions);
+    } catch (error) {
+      if (seq === detailSeq) output.replaceChildren(node("p", error.message, "status error"));
+    }
+  }
+
+  function showJob(row) {
+    selectedJob = row.id;
+    return renderJob(row.id, row.title, true);
+  }
+
+  const records = collection(["任务", "状态", "创建时间", "操作"], {
+    searchLabel: "搜索任务名称、编号或算力",
+    searchText: item => [item.title, item.id, item.context, item.task, statusLabel(item.status)].join(" "),
+    empty: "暂无 dsh 任务",
+    cells: item => {
+      const task = node("div", undefined, "task-cell");
+      const title = node("strong", item.title);
+      title.title = item.title;
+      task.append(title, node("small", item.context || String(item.id), "muted"));
+      return [task, badge(item.status), dateText(item.created), button("查看", () => showJob(item))];
+    },
+  });
+  page.insertBefore(records.element, details.dialog);
+  let jobs = [];
+  let previous = "";
+  let running = false;
+  refresh = async () => {
+    if (running || version !== cycle) return;
+    running = true;
     try {
       const rows = await api("jobs?tool=" + tool);
-      historyList.replaceChildren();
-      if (!rows.length) historyList.append(node("p", "暂无任务", "muted"));
-      for (const item of rows) {
-        const row = node("div", undefined, "row");
-        const location = item.nodes.map(n => n.name + (n.cards.length ? " / 卡 " + n.cards.join(",") : "")).join(" · ");
-        const text = node("div");
-        text.append(node("strong", item.task.slice(0, 80)), node("div", location, "muted"));
-        const controls = node("div", undefined, "actions");
-        controls.append(node("span", labels[item.status] || item.status, "status-pill"),
-          button("查看", () => { focusedJob = item.id; refresh().catch(console.error); }));
-        row.append(text, controls);
-        historyList.append(row);
+      if (version !== cycle) return;
+      const snapshot = JSON.stringify(rows);
+      if (snapshot !== previous) {
+        previous = snapshot;
+        jobs = rows.map(item => {
+          const title = item.subject || (item.kind === "probe" ? "SSH 连通性检查" :
+            tool === "model" ? "未登记模型" : "未登记算子");
+          return {...item, title,
+            context: item.nodes.map(n => n.name + (n.cards.length ? " · 卡 " + n.cards.join(",") : "")).join(" · ")};
+        });
+        records.update(jobs);
       }
-      if (!focusedJob) return;
-      const id = focusedJob;
-      const job = await api("jobs/" + id);
-      if (focusedJob !== id || version !== cycle) return;
-      detail.hidden = false;
-      note.textContent = (labels[job.status] || job.status) + " · " + job.id + (job.message ? " · " + job.message : "");
-      if (output.textContent !== job.log) output.textContent = job.log || "等待执行输出";
-      if (logActions !== id + job.status) {
-        logActions = id + job.status;
-        actions.replaceChildren();
-        for (const [show, text, verb] of [
-          [["queued", "running"].includes(job.status), "取消任务", "cancel"],
-          [job.status === "cleanup-required" && account.role === "admin", "重试远程清理", "cleanup"],
-        ]) {
-          if (show) actions.append(button(text, async () => {
-            try { await api("jobs/" + id + "/" + verb, "POST"); status(logStatus, "请求已提交"); await refresh(); }
-            catch (error) { status(logStatus, error.message, true); }
-          }));
-        }
-      }
-    } finally { inFlight = false; }
-  }
+      if (selectedJob && details.dialog.open) await renderJob(selectedJob);
+    } finally { running = false; }
+  };
   await refresh();
-  if (version === cycle) monitor = setInterval(() => {
-    if (!document.hidden) refresh().catch(error => status(logStatus, error.message, true));
-  }, 3500);
+  if (version === cycle) {
+    monitor = setInterval(() => {
+      if (!document.hidden && page.isConnected) refresh().catch(() => {});
+    }, 4500);
+    if (initialJob) requestAnimationFrame(() => {
+      if (version === cycle && page.isConnected) showJob(jobs.find(item => item.id === initialJob) || {id: initialJob});
+    });
+  }
   return page;
 }
 
@@ -307,11 +615,8 @@ function hostEditor(initial = {}) {
   const section = node("fieldset");
   section.append(node("legend", initial.name || "算力配置"));
   const name = field("算力名称", "host-name", {value: initial.name, required: true});
-  const machine = field("机器标识", "machine", {value: initial.machine_id, required: true, placeholder: "/etc/machine-id"});
-  const cards = field("可分配 NPU 卡", "cards", {value: initial.cards?.join(","), required: true, placeholder: "0-3,6"});
-  const accelerator = field("加速设备", "accelerator", {value: initial.accelerator || "ascend",
-    choices: {ascend: "昇腾 NPU", metax: "沐曦 GPU"}});
-  section.append(fields(name, machine, accelerator, cards));
+  const cards = field("授权设备范围", "cards", {value: initial.cards?.join(","), required: true, placeholder: "0-3,6"});
+  section.append(fields(name, cards));
   const chain = node("div");
   const jumps = [];
   function addJump(details = {}) {
@@ -327,42 +632,90 @@ function hostEditor(initial = {}) {
   for (const hop of initial.jumps || []) addJump(hop);
   const target = hopEditor(initial.target);
   section.append(chain, button("添加一跳", () => addJump()), target.section);
-  const runtimes = {};
+  const permissions = new Map();
+  const permitted = node("fieldset");
+  permitted.append(node("legend", "可用模块"));
   for (const [tool, title] of Object.entries(tools)) {
-    const cfg = initial.runtimes?.[tool] || {};
-    const runtime = node("fieldset");
-    runtime.append(node("legend", title));
-    const image = field("目标机 Docker 镜像", "image", {value: cfg.image, placeholder: "留空时不给该工具分配此机"});
-    const source = field("只读源目录", "source", {value: cfg.source, placeholder: "可选，挂载到 /input"});
-    const network = field("容器网络", "network", {value: cfg.network || "bridge", choices: {
-      bridge: "桥接", host: "宿主机（跨机通信）", none: "禁用",
-    }});
-    runtime.append(fields(image, source, network));
-    section.append(runtime);
-    runtimes[tool] = {image, source, network};
+    const check = node("input");
+    check.type = "checkbox";
+    check.checked = initial.id ? initial.tools.includes(tool) : true;
+    const label = node("label", undefined, "check");
+    label.append(check, node("span", title));
+    permitted.append(label);
+    permissions.set(tool, check);
   }
+  section.append(permitted);
   function input(wrapper) { return wrapper.querySelector("input,select").value.trim(); }
   function values() {
     return {
-      ...(initial.id && {id: initial.id}), name: input(name), machine_id: input(machine), cards: input(cards),
-      accelerator: input(accelerator), target: target.values(), jumps: jumps.map(jump => jump.values()),
-      runtimes: Object.fromEntries(Object.entries(runtimes).filter(([, item]) => input(item.image))
-        .map(([tool, item]) => [tool, {image: input(item.image), source: input(item.source), network: input(item.network)}])),
+      ...(initial.id && {id: initial.id}), name: input(name), cards: input(cards),
+      ...(initial.id && {machine_id: initial.machine_id, accelerator: initial.accelerator}),
+      target: target.values(), jumps: jumps.map(jump => jump.values()),
+      tools: [...permissions].filter(([, check]) => check.checked).map(([tool]) => tool),
     };
   }
   return {section, values};
 }
 
 const adminPages = {
-  async hosts() {
+  async usage(actions) {
+    const page = node("div");
+    actions.append(button("刷新统计", () => openView("usage")));
+    const [managed, history] = await Promise.allSettled([api("usage"),
+      fetch("/operator/api/usage", {cache:"no-store"}).then(r => {
+        if (!r.ok) throw Error("HTTP " + r.status);
+        return r.json();
+      })]);
+    const rows = [];
+    if (managed.status === "fulfilled") {
+      const {groups,archive} = managed.value;
+      for (const tool of ["model","operator"]) {
+        const g = groups[tool];
+        rows.push([tools[tool], "dsh 执行记录", g.calls, g.tokens_in, g.tokens_out,
+          [g.historical_steps && (g.historical_steps + " 次按历史完成步骤计"),
+            g.missing_jobs && (g.missing_jobs + " 个任务无计量记录"),
+            g.calls > g.reported && ((g.calls - g.reported) + " 次用量未完整回传")].filter(Boolean).join(" · ") || "已记录"]);
+      }
+      rows.push([tools.model,"历史交付报告",archive.calls,archive.tokens_in,archive.tokens_out,
+        archive.reports + " 份有用量的报告" + (archive.unmetered ? " · " + archive.unmetered + " 份无用量" : "")]);
+    } else page.append(node("p","dsh 与迁移交付统计读取失败，可刷新重试。","status error"));
+    if (history.status === "fulfilled") {
+      const t = history.value.totals;
+      rows.push([tools.operator,"历史任务调用",t.jobs,t.tokens_in,t.tokens_out,
+        t.priced_jobs ? "已定价部分 ¥" + Number(t.cost).toFixed(4) : "暂无已定价调用"]);
+    } else page.append(node("p","历史算子调用统计读取失败，可刷新重试。","status error"));
+    const summary = node("div",undefined,"resource-summary");
+    for (const [col,label] of [[2,"调用次数"],[3,"输入 Token"],[4,"输出 Token"]]) {
+      const card = panel();
+      card.append(node("span", label, "muted"),node("strong", rows.length ?
+        rows.reduce((n,row)=>n+row[col],0).toLocaleString("zh-CN") : "—"));
+      summary.append(card);
+    }
+    page.append(summary);
+    const detail = panel("按模块与来源");
+    detail.append(table(["模块","数据来源","调用次数","输入 Token","输出 Token","计量说明"],rows),
+      node("p","汇总仅包含有记录的用量。历史迁移取现存交付报告，历史算子按真实调用归集，已排除示例数据。","muted"));
+    page.append(detail);
+    if (history.status === "fulfilled") {
+      const data = history.value;
+      for (const [key, title, dimension] of [["by_task","历史算子按任务","title"],["by_kind","历史算子按调用类型","kind"],["by_day","历史算子按日期","day"]]) {
+        const block = node("details", undefined, "panel");
+        block.append(node("summary",title), table(["分组","调用次数","输入 Token","输出 Token","已定价费用"],
+          data[key].map(row=>[row[dimension],row.jobs,row.tokens_in,row.tokens_out,row.priced_jobs ? "¥"+row.cost.toFixed(4) : "—"])));
+        page.append(block);
+      }
+    }
+    return page;
+  },
+
+  async hosts(pageActions) {
     const hosts = await api("hosts");
     const page = node("div");
-    page.append(node("h1", "算力资源池"));
     const current = panel("已登记算力");
     const notice = node("p", "", "status");
-    const list = node("div", undefined, "list");
+    const rows = [];
     const selected = new Map();
-    const edit = panel("配置算力");
+    const edit = drawer(page, "登记算力");
     const form = node("form", undefined, "host-editor");
     const editors = node("div");
     let entries = [];
@@ -376,29 +729,35 @@ const adminPages = {
       editors.append(editor.section);
     };
     for (const host of hosts) {
-      const row = node("div", undefined, "row");
       const check = node("input");
       check.type = "checkbox";
       selected.set(host.id, check);
       const label = node("label", undefined, "check");
-      label.append(check, node("strong", host.name), node("span", "卡 " + host.cards.join(",") +
-        " · " + (host.jumps.length + 1) + " 段 SSH · " + host.tools.map(tool => tools[tool]).join("、"), "muted"));
-      row.append(label, button("编辑", () => { add(host); edit.scrollIntoView({behavior: "smooth"}); }),
-        button("删除", async () => {
-          if (!window.confirm("删除算力 " + host.name + "？")) return;
-          try { await api("hosts/" + host.id, "DELETE"); openView("hosts"); }
-          catch (error) { status(notice, error.message, true); }
-        }));
-      list.append(row);
+      label.append(check, node("strong", host.name));
+      const identity = node("div", undefined, "node-identity");
+      identity.append(label, node("small", (host.accelerator === "metax" ? "沐曦 GPU" : "昇腾 NPU") +
+        " · " + (host.jumps.length + 1) + " 段 SSH", "muted"));
+      const actions = node("div", undefined, "actions");
+      actions.append(button("编辑", () => {
+        entries = []; editors.replaceChildren(); add(host); edit.title("编辑算力"); edit.dialog.showModal();
+      }), button("删除", async () => {
+        if (!window.confirm("删除算力 " + host.name + "？")) return;
+        try { await api("hosts/" + host.id, "DELETE"); openView("hosts"); }
+        catch (error) { status(notice, error.message, true); }
+      }, "text-action"));
+      const permissions = node("div", undefined, "capabilities");
+      for (const tool of host.tools) permissions.append(node("span", tools[tool]));
+      rows.push([identity, host.cards.join(", "), permissions, actions]);
     }
-    if (!hosts.length) list.append(node("p", "暂无登记算力", "muted"));
-    current.append(list, button("批量检查 SSH", async () => {
+    const list = table(["算力节点", "设备编号", "可用模块", "操作"], rows, "暂无登记算力");
+    const hostActions = node("div", undefined, "host-actions");
+    current.append(list, hostActions);
+    hostActions.append(button("检查连接与设备", async () => {
       const ids = [...selected.entries()].filter(([, check]) => check.checked).map(([id]) => id);
       if (!ids.length) return status(notice, "请先选中算力", true);
       try {
         const job = await api("probe", "POST", {hosts: ids});
-        await openView("model");
-        focusedJob = job.id;
+        await openView("model", "records", job.id);
       } catch (error) { status(notice, error.message, true); }
     }), notice);
     form.append(editors, button("添加一台算力", () => add({})));
@@ -407,16 +766,24 @@ const adminPages = {
       await api("hosts", "PUT", entries.map(editor => editor.values()));
       await openView("hosts");
     });
-    edit.append(form);
-    if (!hosts.length) add({});
-    page.append(current, edit);
+    edit.body.append(form);
+    pageActions.append(button("登记算力", () => {
+      entries = []; editors.replaceChildren(); add({}); edit.title("登记算力"); edit.dialog.showModal();
+    }, "primary"));
+    const summary = node("div", undefined, "resource-summary");
+    for (const [title, count] of [["登记节点", hosts.length], ["可分配设备", hosts.reduce((sum,h)=>sum+h.cards.length,0)],
+      ["多跳连接", hosts.filter(h=>h.jumps.length).length]]) {
+      const metric = panel();
+      metric.append(node("span",title,"muted"),node("strong",String(count)));
+      summary.append(metric);
+    }
+    page.append(summary, current);
     return page;
   },
 
   async providers() {
     const data = await api("providers");
     const page = node("div");
-    page.append(node("h1", "模型供应商"));
     const split = node("div", undefined, "split");
     for (const [tool, title] of Object.entries(tools)) {
       const config = data[tool] || {};
@@ -447,7 +814,6 @@ const adminPages = {
   async users() {
     const users = await api("users");
     const page = node("div");
-    page.append(node("h1", "账号管理"));
     const list = panel("用户");
     const notice = node("p", "", "status");
     for (const user of users) {
@@ -489,7 +855,6 @@ const adminPages = {
   async license() {
     const data = await api("license");
     const page = node("div");
-    page.append(node("h1", "License"));
     const current = panel("授权与用量");
     current.append(
       node("p", "授权 " + data.npu_limit + " 张 · 已登记 " + data.registered + " 张 · 在用 " + data.in_use + " 张"),
@@ -515,4 +880,17 @@ const adminPages = {
   },
 };
 
-api("session").then(workspace).catch(loginView);
+async function begin() {
+  try {
+    const setup = await api("setup");
+    if (setup.required && !setup.legacy) return loginView(setup);
+    try { workspace(await api("session")); }
+    catch (error) {
+      if (error.status !== 401) throw error;
+      loginView(setup);
+    }
+  } catch (error) {
+    status(byId("entry-status"), error.message, true);
+  }
+}
+void begin();

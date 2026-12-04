@@ -1,38 +1,84 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-toolchain-app="unified">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>天宽科技 · 算力调优工具链</title>
   <link rel="icon" href="/brand/tanku.png">
   <link rel="stylesheet" href="/workbench.css">
-  <script src="/workbench.js" defer></script>
+  <script type="module" src="/workbench.js"></script>
 </head>
 <body>
+<svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><defs>
+  <symbol id="shell-i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="shell-i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 17l9 5 9-5"/></symbol>
+  <symbol id="shell-i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="shell-i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+  <symbol id="shell-i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="shell-i-box" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="M3 7v10l9 5 9-5V7M12 12v10"/></symbol>
+  <symbol id="shell-i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  <symbol id="shell-i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="shell-i-moon" viewBox="0 0 24 24"><path d="M20 15a8 8 0 0 1-11-11A8 8 0 1 0 20 15Z"/></symbol>
+  <symbol id="shell-i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+  <symbol id="shell-i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="shell-i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></symbol>
+  <symbol id="shell-i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 11v6M12 7h.01"/></symbol>
+  <symbol id="shell-i-terminal" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="m6 9 3 3-3 3m6 0h6"/></symbol>
+  <symbol id="shell-i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="shell-i-zap" viewBox="0 0 24 24"><path d="M13 2 4 13h7l-1 9 10-12h-7l0-8Z"/></symbol>
+  <symbol id="shell-i-x" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+  <symbol id="shell-i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+  <symbol id="shell-i-refresh" viewBox="0 0 24 24"><path d="M20 8a8 8 0 0 0-14-3L3 8m0-5v5h5m-4 8a8 8 0 0 0 14 3l3-3m0 5v-5h-5"/></symbol>
+  <symbol id="shell-i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+  <symbol id="shell-i-alert" viewBox="0 0 24 24"><path d="M12 3 2 20h20L12 3Z"/><path d="M12 9v5m0 3h.01"/></symbol>
+  <symbol id="shell-i-code" viewBox="0 0 24 24"><path d="m8 5-6 7 6 7m8-14 6 7-6 7m-3-17-2 20"/></symbol>
+</defs></svg>
   <header class="topbar">
-    <div class="brand"><img src="/brand/tanku.png" alt="天宽科技"><span>算力调优工具链</span></div>
-    <div id="account" class="account" hidden><span id="account-name"></span><button type="button" id="logout">退出</button></div>
+    <div class="brand"><button id="nav-toggle" type="button" aria-controls="sidebar" aria-expanded="false">导航</button><img src="/brand/tanku.png" alt="天宽科技"><span>算力调优工具链</span></div>
+    <div id="page-context" class="page-context" hidden>
+      <h1 id="module-path" aria-live="polite"><span id="path-group"></span><span class="crumb-divider" aria-hidden="true">›</span><strong id="path-page"></strong></h1>
+      <div id="page-actions" class="actions"></div>
+    </div>
+
   </header>
   <main id="main">
+    <p id="entry-status" class="entry-status muted" role="status">正在连接工作台…</p>
+    <section id="setup" class="login panel" hidden>
+      <h1>初始化管理员</h1>
+      <p class="muted">为账号 <strong id="setup-admin"></strong> 设置密码。</p>
+      <form id="setup-form">
+        <label><span id="setup-credential-label">一次性初始化码</span><input name="token" autocomplete="one-time-code" required></label>
+        <p id="setup-token-help" class="field-help">在部署机上运行 <code>docker compose exec web cat /state/setup-token</code> 获取初始化码。</p>
+        <label>管理员密码<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+        <label>确认密码<input name="confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+        <div class="actions">
+          <button class="primary">初始化并进入工作台</button>
+          <button id="setup-other-login" type="button" hidden>使用其他账号登录</button>
+        </div>
+        <p class="status" role="status"></p>
+      </form>
+    </section>
     <section id="login" class="login panel" hidden>
       <h1>登录工具链</h1>
       <form id="login-form">
         <label>账号<input name="name" autocomplete="username" required></label>
         <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
-        <button class="primary">登录</button>
+        <div class="actions">
+          <button class="primary">登录</button>
+          <button id="login-back-setup" type="button" hidden>初始化管理员</button>
+        </div>
         <p class="status" role="status"></p>
       </form>
     </section>
     <div id="workspace" class="workspace" hidden>
-      <nav class="rail" id="nav" aria-label="工作台">
-        <button data-view="model">模型适配</button>
-        <button data-view="operator">算子开发调优</button>
-        <button data-view="hosts" data-admin>算力资源池</button>
-        <button data-view="providers" data-admin>模型供应商</button>
-        <button data-view="users" data-admin>账号管理</button>
-        <button data-view="license" data-admin>License</button>
-      </nav>
-      <section id="view" aria-live="off"></section>
+      <aside id="sidebar" aria-label="工作区侧栏">
+        <div class="rail-brand"><span class="brand-mark"><img src="/brand/tanku.png" alt="天宽科技"></span><strong>算力调优工具链</strong></div>
+        <nav class="rail" id="nav" aria-label="工作区导航"></nav>
+        <div id="account" class="account" hidden><span class="avatar" id="avatar" aria-hidden="true"></span><span id="account-name"></span><button type="button" id="logout">退出</button></div>
+      </aside>
+      <section class="workspace-content">
+      <div id="product-views" class="product-views" hidden></div>
+      <section id="view" aria-live="off"></section></section>
     </div>
   </main>
 </body>

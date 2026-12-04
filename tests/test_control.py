@@ -17,13 +17,13 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "STATE", tmp_path)
     monkeypatch.setattr(store, "JOBS", tmp_path / "jobs")
     monkeypatch.setattr(store, "KEY_FILE", tmp_path / "encryption.key")
-    password = tmp_path / "admin"
-    password.write_text("test-admin-pass")
-    monkeypatch.setenv("TOOLCHAIN_ADMIN_PASSWORD_FILE", str(password))
+    monkeypatch.setenv("TOOLCHAIN_ADMIN_USER", "admin")
     store.init()
     admin = TestClient(app)
-    res = admin.post("/api/login", json={"name": "admin", "password": "test-admin-pass"})
-    assert res.status_code == 200
+    res = admin.post("/api/setup", json={
+        "token": store.setup_token_path().read_text().strip(), "password": "test-admin-pass",
+    })
+    assert res.status_code == 201
     for name in ("engineer", "second"):
         row = admin.post("/api/users", json={"name": name, "password": "test-user-pass"})
         assert row.status_code == 201
@@ -91,7 +91,7 @@ def test_multi_host_leases_and_access(environment, monkeypatch, tmp_path):
         assert admin.put(f"/api/providers/{tool}", json={
             "name": "fixture", "url": "https://provider.example.test/v1", "model": model, "key": "provider-key",
         }).status_code == 200
-    payload = {"tool": "model", "task": "运行轻量任务", "nodes": [
+    payload = {"tool": "model", "subject": "Example/Model", "task": "运行轻量任务", "nodes": [
         {"host_id": row["id"], "cards": "0,2-3"} for row in rows
     ]}
     job = engineer.post("/api/jobs", json=payload).json()["id"]
@@ -110,6 +110,8 @@ def test_multi_host_leases_and_access(environment, monkeypatch, tmp_path):
         assert [node["cards"] for node in snapshot["nodes"]] == [[0, 2, 3], [0, 2, 3]]
     assert engineer.post(f"/api/jobs/{job}/cancel").status_code == 200
     assert admin.get("/api/license").json()["in_use"] == 0
+    assert engineer.get("/api/jobs/" + job).json()["subject"] == "Example/Model"
+    assert engineer.get("/api/jobs?tool=model").json()[0]["task"] == "运行轻量任务"
     assert second.post("/api/jobs", json=payload | {"tool": "operator"}).status_code == 202
 
 
@@ -129,3 +131,72 @@ def test_card_ranges():
     for bad in ("", "8-6", "0, 999", "0,,1", "0 - x"):
         with pytest.raises(ValueError):
             store.parse_cards(bad)
+
+
+def test_first_setup_is_one_time_and_keeps_existing_admin(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "STATE", tmp_path)
+    monkeypatch.setattr(store, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(store, "KEY_FILE", tmp_path / "encryption.key")
+    monkeypatch.setenv("TOOLCHAIN_ADMIN_USER", "first-admin")
+    client = TestClient(app)
+    store.init()
+    path = store.setup_token_path()
+    token = path.read_text().strip()
+    assert path.stat().st_mode & 0o777 == 0o600
+    store.init()
+    assert path.read_text().strip() == token
+    assert client.get("/api/setup").json() == {"required": True, "name": "first-admin"}
+    payload = {"token": token, "password": "configured-pass"}
+    assert client.post("/api/login", json={"name": "first-admin", "password": "configured-pass"}).status_code == 401
+    assert client.post("/api/setup", json=payload | {"token": "错误初始化码"}).status_code == 403
+    assert client.post("/api/setup", json=payload).status_code == 201
+    assert client.get("/api/session").json() == {"name": "first-admin", "role": "admin"}
+    assert client.post("/api/setup", json=payload).status_code == 409
+    store.init()
+    assert not path.exists()
+    assert client.get("/api/setup").json() == {"required": False}
+    assert TestClient(app).post("/api/login", json={
+        "name": "first-admin", "password": "configured-pass",
+    }).status_code == 200
+
+
+@pytest.mark.parametrize("uses_initial", [True, False])
+def test_upgrade_initial_admin_password(tmp_path, monkeypatch, uses_initial):
+    monkeypatch.setattr(store, "STATE", tmp_path)
+    monkeypatch.setattr(store, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(store, "KEY_FILE", tmp_path / "encryption.key")
+    name = "upgrade-initial" if uses_initial else "upgrade-custom"
+    monkeypatch.setenv("TOOLCHAIN_ADMIN_USER", name)
+    initial_file = tmp_path / "old-bootstrap"
+    initial_file.write_text("test-bootstrap-password\n")
+    monkeypatch.setenv("TOOLCHAIN_LEGACY_ADMIN_PASSWORD_FILE", str(initial_file))
+    current = "test-bootstrap-password" if uses_initial else "test-custom-password"
+    store.init()
+    with store.db(True) as db:
+        db.execute("INSERT INTO users VALUES (?, 'admin', ?, 1)", (name, store.hash_password(current)))
+        db.execute("INSERT INTO users VALUES ('upgrade-member', 'user', ?, 1)",
+                   (store.hash_password("test-member-password"),))
+        db.execute("INSERT INTO jobs(id,username,tool,kind,task,allocation,status,created,deadline) "
+                   "VALUES ('1234567890abcdef1234567890abcdef', ?, 'model', 'run', '已有任务', '[]', 'succeeded', 1, 2)", (name,))
+    existing = TestClient(app)
+    assert existing.post("/api/login", json={"name": name, "password": current}).status_code == 200
+    store.init()
+    client = TestClient(app)
+    if not uses_initial:
+        assert client.get("/api/setup").json() == {"required": False}
+        assert existing.get("/api/session").status_code == 200
+        return
+    assert client.get("/api/setup").json() == {"required": True, "name": name, "legacy": True}
+    assert existing.get("/api/session").status_code == 401
+    assert client.post("/api/login", json={"name": name, "password": current}).status_code == 403
+    member = TestClient(app)
+    assert member.post("/api/login", json={"name": "upgrade-member", "password": "test-member-password"}).status_code == 200
+    assert client.post("/api/setup", json={"token": "wrong", "password": "test-new-password"}).status_code == 403
+    assert client.post("/api/setup", json={"token": current, "password": current}).status_code == 400
+    assert client.post("/api/setup", json={"token": current, "password": "test-new-password"}).status_code == 201
+    assert client.get("/api/session").json() == {"name": name, "role": "admin"}
+    assert client.get("/api/jobs/1234567890abcdef1234567890abcdef").json()["task"] == "已有任务"
+    store.init()
+    assert client.get("/api/setup").json() == {"required": False}
+    assert client.post("/api/setup", json={"token": current, "password": "another-password"}).status_code == 409
+    assert TestClient(app).post("/api/login", json={"name": name, "password": current}).status_code == 401

@@ -88,7 +88,10 @@ def prepare_launch(agent: str, prompt: str) -> tuple[list[str], dict[str, str]]:
     env["DSH_PROFILE"] = "headless"
     env.pop("DSH_SESSION_ID", None)
     env["WORK_DIR"] = str(cwd)
-    if not env.get("OPX_LLM_KEY"):
+    if repo == Path("/work") and llm_patch.resolve() == Path("/work/provider.json"):
+        # This local proxy has a fixed placeholder credential. The provider key stays in the worker.
+        env["TOOLCHAIN_PROXY_TOKEN"] = "local"
+    if not env.get("OPX_LLM_KEY") and not env.get("TOOLCHAIN_PROXY_TOKEN"):
         # Shell-tool environments intentionally remove *KEY* and *SECRET*.
         # Restore only non-secret configuration supplied by the console parent;
         # never rename a credential to evade the tool environment filter.

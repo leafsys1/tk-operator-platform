@@ -41,8 +41,23 @@ type MetaForm = typeof EMPTY_META_FORM;
 const findImage = (list: HostImage[], id: number | null | undefined): HostImage | null =>
   id == null ? null : (list.find((i) => i.id === id) ?? null);
 
-export default function App() {
-  const [view, setView] = useState<View>("tasks");
+const managed = document.documentElement.dataset.toolchainApp === "unified";
+const managedViews = new Set<View>(["tasks", "stages", "tests", "library", "usage"]);
+
+function notifyWorkbench(action: "new" | "jobs" | "settings", options?: { seed?: string; view?: string }) {
+  window.dispatchEvent(new CustomEvent("workbench-action", {detail: {tool: "operator", action, ...options}}));
+}
+
+function initialView(): View {
+  const fragment = location.hash.slice(1) as View;
+  return managed && managedViews.has(fragment) ? fragment : "tasks";
+}
+
+export default function App({ section, navigation }: { section?: string; navigation?: number } = {}) {
+  const [view, setView] = useState<View>(initialView);
+  useEffect(() => {
+    if (managed && section && managedViews.has(section as View)) setView(section as View);
+  }, [section, navigation]);
   const [taskId, setTaskId] = useState<number | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [err, setErr] = useState<string | null>(null);
@@ -51,6 +66,8 @@ export default function App() {
   const [task, setTask] = useState<TaskDetail | null>(null);
   const [stageMap, setStageMap] = useState<Record<number, StageTaskView>>({});
   const [listFilter, setListFilter] = useState<"all" | "active" | "draft">("all");
+  const [taskSearch, setTaskSearch] = useState("");
+
   const [hosts, setHosts] = useState<Host[]>([]);
   const [images, setImages] = useState<HostImage[]>([]);
   /** 当前查看服务器的镜像清单错误（与空清单分开：失败不能伪装成「没有镜像」）。 */
@@ -243,13 +260,27 @@ export default function App() {
     setView("task");
   };
 
+  const query = taskSearch.trim().toLocaleLowerCase();
+  const visibleTasks = tasks.filter(t =>
+    (listFilter === "all" || (listFilter === "draft" ? t.is_draft : !t.is_draft)) &&
+    [t.title,t.op_name,String(t.id)].some(value => value?.toLocaleLowerCase().includes(query))
+  );
+
   const openNewTask = () => {
+    if (managed) {
+      notifyWorkbench("new");
+      return;
+    }
     setDraftId(null);
     setErr(null);
     setView("task-new");
   };
 
   const openDraft = (id: number) => {
+    if (managed) {
+      openTask(id);
+      return;
+    }
     setDraftId(id);
     setErr(null);
     setView("task-new");
@@ -501,9 +532,9 @@ export default function App() {
   const taskVersionLabel = task && taskMajor != null ? `v${taskMajor}.${task.version_minor ?? 0}` : null;
 
   return (
-    <div className="grid min-h-screen" style={{ gridTemplateColumns: "214px 1fr" }}>
+    <div className="grid min-h-screen" style={{ gridTemplateColumns: managed ? "minmax(0,1fr)" : "214px 1fr" }}>
       {/* 侧栏 */}
-      <aside
+      {!managed && <aside
         className="px-3 py-4"
         style={{ background: "var(--panel)", borderRight: "1px solid var(--border)", backdropFilter: "blur(16px)" }}
       >
@@ -524,6 +555,10 @@ export default function App() {
               <button
                 key={n.label}
                 onClick={() => {
+                  if (managed && (n.key === "hosts" || n.key === "api")) {
+                    notifyWorkbench("settings", { view: n.key === "hosts" ? "hosts" : "providers" });
+                    return;
+                  }
                   // 侧栏直接进「测试管理」= 无来路任务，TestPanel 按默认（最新任务）选中
                   if (n.key === "tests") setTestsTaskId(null);
                   void leaveView(n.key);
@@ -537,6 +572,12 @@ export default function App() {
               </button>
             );
           })}
+          {managed && (
+            <button className="flex items-center gap-3 rounded-md px-3 py-[7px] text-left text-xs"
+              onClick={() => notifyWorkbench("jobs")}>
+              <span className="w-4 text-center" aria-hidden>▤</span> dsh 执行任务
+            </button>
+          )}
         </nav>
         <div className="mt-6 px-3 text-[11px] leading-relaxed" style={{ color: "var(--fg-mute)" }}>
           {projectHost ? (
@@ -551,14 +592,14 @@ export default function App() {
             "尚未登记服务器"
           )}
         </div>
-      </aside>
+      </aside>}
 
       <main className="min-w-0 p-6">
-        <header className="mb-4 flex flex-wrap items-end gap-4">
+        <header hidden={managed && managedViews.has(view)} className="mb-4 flex flex-wrap items-end gap-4">
           <div>
             <h1 className="m-0 text-[19px] font-semibold">
               {view === "tasks"
-                ? "任务"
+                ? "算子任务"
                 : view === "hosts"
                   ? "服务器与镜像"
                   : view === "task-new"
@@ -608,14 +649,19 @@ export default function App() {
                 ← 任务列表
               </button>
             )}
-            {view === "task" && task && (
+            {view === "task" && task && managed && (
+              <button className="btn btn-primary" onClick={() => notifyWorkbench("new", { seed: task.op_name || task.title })}>
+                从此规格发起 dsh 任务
+              </button>
+            )}
+            {view === "task" && task && !managed && (
               <button className="btn btn-danger" onClick={() => setDeleteTaskTarget(task.id)}>
                 删除任务
               </button>
             )}
-            <button className="btn" onClick={() => setTheme(theme === "light" ? "dark" : "light")}>
+            {!managed && <button className="btn" onClick={() => setTheme(theme === "light" ? "dark" : "light")}>
               {theme === "light" ? "暗" : "亮"}
-            </button>
+            </button>}
             {view === "hosts" && (
               <button className="btn btn-primary" onClick={doProbe} disabled={busy}>
                 {busy ? "探针中…" : "重新探针"}
@@ -632,8 +678,9 @@ export default function App() {
 
         {/* ========== 任务列表 ========== */}
         {view === "tasks" && (
-          <section className="card overflow-hidden">
-            <div className="flex items-center gap-2 px-4 py-3">
+          <section className={managed ? "operator-list" : "card overflow-hidden"}>
+            <div className="operator-filters flex flex-wrap items-center gap-2 px-4 py-3">
+              {managed && <input type="search" aria-label="搜索算子名称或任务编号" placeholder="搜索算子名称或任务编号" value={taskSearch} onChange={e=>setTaskSearch(e.target.value)}/>}
               <span className="text-xs" style={{ color: "var(--fg-dim)" }}>
                 共 {tasks.length} 个任务{draftCount > 0 ? ` · 草稿 ${draftCount}` : ""}
               </span>
@@ -653,6 +700,8 @@ export default function App() {
                 + 新建任务
               </button>
             </div>
+            <div className={managed ? "operator-table-card card" : ""}>
+            {managed && <h2>算子列表</h2>}
             <div className="tbl-wrap overflow-auto">
               <table>
                 <thead>
@@ -666,10 +715,10 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {tasks.filter((t) => listFilter === "all" || (listFilter === "draft" ? t.is_draft : !t.is_draft)).map((t) => (
+                  {visibleTasks.map((t) => (
                     <tr key={t.id}>
                       <td>
-                        <b>{t.title}</b>
+                        <button className="task-link" onClick={() => t.is_draft ? openDraft(t.id) : openTask(t.id)}>{t.title}</button>
                         {t.is_draft && <span className="chip ml-2">草稿</span>}
                         <div className="mono" style={{ color: "var(--fg-mute)" }}>
                           {t.op_name}
@@ -727,15 +776,16 @@ export default function App() {
                       </td>
                     </tr>
                   ))}
-                  {tasks.filter((t) => listFilter === "all" || (listFilter === "draft" ? t.is_draft : !t.is_draft)).length === 0 && (
+                  {visibleTasks.length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-xs" style={{ color: "var(--fg-mute)" }}>
-                        还没有任务。点「+ 新建任务」开始定义第一个算子。
+                        {tasks.length ? "当前条件下没有匹配的任务。" : "暂无算子任务。"}
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
+            </div>
             </div>
           </section>
         )}
@@ -755,7 +805,8 @@ export default function App() {
         {/* ========== 对话（P0-2） ========== */}
 
         {/* ========== 案例库（占位：外置 bundle + 导入脚本） ========== */}
-        {view === "library" && <CasePanel onOpenTask={openTask} />}
+        {view === "library" && <CasePanel onOpenTask={openTask}
+          onCompose={managed ? (name) => notifyWorkbench("new", { seed: name }) : undefined} />}
 
         {/* ========== 任务开始（新建任务 · 对话式定义） ========== */}
         {view === "task-new" && (
@@ -781,6 +832,7 @@ export default function App() {
         {view === "task" && task && (
           <TaskWorkbench
             task={task}
+            readOnly={managed}
             stageView={stageMap[task.id] ?? null}
             onChanged={() => {
               void loadTasks();

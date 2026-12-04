@@ -10,5 +10,5 @@ export default defineConfig({
     port: 5173,
     proxy: { "/api": "http://127.0.0.1:8077" },
   },
-  build: { outDir: "dist", emptyOutDir: true },
+  build: { outDir: "dist", emptyOutDir: true, rollupOptions: { preserveEntrySignatures: "strict", input: { index: "index.html", workspace: "src/workspace.tsx" }, output: { entryFileNames: "assets/[name].js" } } },
 });

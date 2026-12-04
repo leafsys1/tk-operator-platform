@@ -254,6 +254,8 @@ class Handler(BaseHTTPRequestHandler):
             "/": ("portal.html", "text/html; charset=utf-8"),
             "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
             "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+            "/task-composer.js": ("task-composer.js", "text/javascript; charset=utf-8"),
+            "/workspace-ui.js": ("workspace-ui.js", "text/javascript; charset=utf-8"),
         }
         if path in static and self.command in ("GET", "HEAD"):
             return self.local_file(*static[path])
@@ -279,8 +281,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != 'HEAD': self.wfile.write(logo)
             return
-        if path in ('/model', '/operator') and self.command in ('GET', 'HEAD'):
-            self.send_response(308); self.send_header('Location', path + '/'); self.send_header('Content-Length', '0'); self.end_headers(); return
+        if path in ("/model", "/model/", "/model/index.html", "/operator", "/operator/", "/operator/index.html", "/operator/workspace", "/model/workspace") and self.command in ("GET", "HEAD"):
+            tool = path.split("/")[1]
+            self.send_response(302)
+            self.send_header("Location", f"/#{tool}/tasks")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         target = route(self.path)
         if not target: return self.fail(404)
         name, upstream_path = target
@@ -295,6 +303,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(403)
             if self.command not in ("GET", "HEAD"):
                 return self.unavailable("历史工作台只读。新任务请从算力调优工具链提交。")
+            if name == "model" and decoded == "/model/ui-template":
+                source = Path(__file__).resolve().parents[1] / "legacy/model/static/index.html"
+                html = source.read_bytes()
+                body = html.split(b"<body>", 1)[1].split(b"<script", 1)[0]
+                body = rewrite_text(body, "model")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return
             keys = {key.casefold() for key, _ in parse_qsl(parts.query, keep_blank_values=True)}
             if "write" in keys or decoded.startswith("/operator/api/proto"):
                 return self.fail(403)
@@ -352,7 +374,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(payload) > TEXT_LIMIT: connection.close(); return self.fail(502)
             payload = rewrite_text(payload, name)
             if typ == 'text/html':
-                try: payload = apply_visual_theme(payload, name)
+                try:
+                    payload = apply_visual_theme(payload, name)
                 except UnicodeError:
                     connection.close(); return self.fail(502)
         self.send_response(response.status)

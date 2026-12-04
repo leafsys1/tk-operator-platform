@@ -7,7 +7,7 @@ from pathlib import Path
 import docker
 from docker.errors import APIError, NotFound
 
-from . import store
+from . import reproduction, store
 
 HOST_STATE = Path(os.environ["TOOLCHAIN_HOST_STATE"])
 IMAGE = os.environ["TOOLCHAIN_IMAGE"]
@@ -42,25 +42,45 @@ def claim(c, row):
     if row["kind"] == "cleanup" and (output / "result.json").exists():
         (output / "result.json").unlink()
     data = store.decrypt(c, row["secret"])
+    if data.get("subject") and row["kind"] == "run":
+        recipe_key = reproduction.key(row["username"], data, row["tool"], row["task"])
+        data["recipe_key"] = recipe_key
+        saved = store.STATE / "recipes" / (recipe_key + ".json")
+        if saved.is_file():
+            data["recipe"] = json.loads(saved.read_text())
+        elif data.get("allow_archive") and row["tool"] == "model":
+            data["recipe"] = reproduction.historical(data["subject"], Path("/legacy-data/model/_delivery"))
+    data["models_root"] = os.environ.get("TOOLCHAIN_MODEL_ROOT", REMOTE_ROOT + "/models")
+    try:
+        data["image_catalog"] = json.loads(os.environ.get("TOOLCHAIN_IMAGE_CATALOG") or "{}")
+        if not isinstance(data["image_catalog"], dict):
+            raise ValueError
+    except ValueError:
+        store.finish(c, job_id, "failed", "部署镜像目录 JSON 无效")
+        return False
     store.atomic_json(root / "input.json", {
         **data, "id": job_id, "kind": row["kind"], "tool": row["tool"], "task": row["task"],
         "deadline": row["deadline"], "remote_root": REMOTE_ROOT,
     })
     c.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
+    return True
 
 
 def create(docker_client, job_id):
     root = HOST_STATE / "jobs" / job_id
+    bindings = {
+        str(root / "input.json"): {"bind": "/job/input.json", "mode": "ro"},
+        str(root / "output"): {"bind": "/job/output", "mode": "rw"},
+    }
+    if (store.STATE / "operator-workflow").is_dir():
+        bindings[str(HOST_STATE / "operator-workflow")] = {"bind": "/workflow", "mode": "ro"}
     container = docker_client.containers.create(
         IMAGE, command=["python", "-m", "control.worker"], name=name(job_id), init=True,
         labels={"io.tiankuan.toolchain.worker": "1"},
         read_only=True, security_opt=["no-new-privileges:true"], cap_drop=["ALL"],
         cap_add=["CHOWN", "KILL", "SETUID", "SETGID"], pids_limit=256, mem_limit="1536m", nano_cpus=2_000_000_000,
         tmpfs={"/work": "rw,exec,nosuid,nodev,mode=0755,size=256m", "/tmp": "rw,nosuid,nodev,size=64m"},
-        volumes={
-            str(root / "input.json"): {"bind": "/job/input.json", "mode": "ro"},
-            str(root / "output"): {"bind": "/job/output", "mode": "rw"},
-        },
+        volumes=bindings,
         log_config=docker.types.LogConfig(type="local", config={"max-size": "1m", "max-file": "2"}),
     )
     container.start()
@@ -78,9 +98,19 @@ def settle(row, container):
     else:
         result = {"status": "cancelled" if row["status"] == "cancelling" else "failed",
                   "message": "任务进程结束且未记录远端容器"}
+    recipe = None
+    recipe_file = root / "output" / "recipe.json"
+    if result["status"] == "succeeded" and recipe_file.is_file():
+        recipe = json.loads(recipe_file.read_text())
+        dest = store.STATE / "recipes"
+        dest.mkdir(exist_ok=True, mode=0o700)
+        store.atomic_json(dest / (recipe["key"] + ".json"), recipe)
     if container:
         container.remove()
     with store.db(True) as c:
+        if recipe is not None:
+            c.execute("INSERT OR REPLACE INTO packages VALUES (?, ?, ?)",
+                      (job_id, recipe["subject"], (root / "output/reproduction.zip").stat().st_size))
         if result["status"] == "cleanup-required":
             c.execute("UPDATE jobs SET status=?, message=? WHERE id=?", (result["status"], result["message"], job_id))
         else:
@@ -100,8 +130,7 @@ def tick(docker_client):
                 store.finish(c, row["id"], "failed", "License 已失效，未启动任务")
             elif row["deadline"] <= now and row["kind"] != "cleanup":
                 store.finish(c, row["id"], "failed", "排队超时")
-            elif available:
-                claim(c, row)
+            elif available and claim(c, row):
                 pending.append(dict(row) | {"status": "running"})
                 available -= 1
     for row in pending:

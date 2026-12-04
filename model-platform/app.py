@@ -2452,9 +2452,19 @@ class H(BaseHTTPRequestHandler):
             cap["running"] = r
             return self._json(cap)
         if u.path == "/api/jobs":
+            try:
+                limit = int((q.get("limit") or ["50"])[0])
+                offset = int((q.get("offset") or ["0"])[0])
+                if not 1 <= limit <= 500 or not 0 <= offset <= 1_000_000:
+                    raise ValueError
+            except ValueError:
+                return self._json({"error": "任务分页参数无效"}, 400)
             c = db()
-            rows = c.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 50").fetchall()
-            c.close()
+            try:
+                rows = c.execute("SELECT * FROM jobs ORDER BY created_at DESC, job_id DESC LIMIT ? OFFSET ?",
+                                 (limit, offset)).fetchall()
+            finally:
+                c.close()
             return self._json([dict(x) for x in rows])
         if u.path == "/api/agent":
             cfg = agent_config()

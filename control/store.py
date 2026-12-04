@@ -76,7 +76,10 @@ def init():
             id TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES users(name), tool TEXT NOT NULL,
             kind TEXT NOT NULL, task TEXT NOT NULL, allocation TEXT NOT NULL, secret BLOB,
             status TEXT NOT NULL, created INTEGER NOT NULL, deadline INTEGER NOT NULL,
-            message TEXT NOT NULL DEFAULT ''
+            message TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS packages (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id), subject TEXT NOT NULL, size INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS leases (
             host_id TEXT NOT NULL REFERENCES hosts(id), card INTEGER NOT NULL,
@@ -84,18 +87,63 @@ def init():
         );
         """)
     with db(True) as c:
+        if "subject" not in {row["name"] for row in c.execute("PRAGMA table_info(jobs)")}:
+            c.execute("ALTER TABLE jobs ADD COLUMN subject TEXT NOT NULL DEFAULT ''")
+            c.execute("""UPDATE jobs SET subject=(SELECT p.subject FROM packages p WHERE p.job_id=jobs.id)
+                         WHERE id IN (SELECT job_id FROM packages)""")
+            for job in c.execute("SELECT id,secret FROM jobs WHERE secret IS NOT NULL AND subject=''").fetchall():
+                subject = decrypt(c, job["secret"]).get("subject", "")
+                if subject:
+                    c.execute("UPDATE jobs SET subject=? WHERE id=?", (subject, job["id"]))
         c.execute("INSERT OR IGNORE INTO meta VALUES ('installation', ?)", (secrets.token_hex(16),))
         if not KEY_FILE.is_file():
             with os.fdopen(os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
                 f.write(Fernet.generate_key())
-        if c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone() is None:
-            file = os.environ.get("TOOLCHAIN_ADMIN_PASSWORD_FILE")
-            if not file:
-                raise RuntimeError("首次启动需要 TOOLCHAIN_ADMIN_PASSWORD_FILE")
-            password = Path(file).read_text().rstrip("\r\n")
-            name = os.environ.get("TOOLCHAIN_ADMIN_USER", "admin")
-            check_user(name, password)
-            c.execute("INSERT INTO users VALUES (?, 'admin', ?, 1)", (name, hash_password(password)))
+        if needs_setup(c):
+            path = setup_token_path()
+            if not path.exists():
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                    f.write(secrets.token_urlsafe(24) + "\n")
+        else:
+            setup_token_path().unlink(missing_ok=True)
+            detect_legacy_setup(c)
+
+
+def needs_setup(connection):
+    return connection.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone() is None
+
+
+def setup_token_path():
+    return STATE / "setup-token"
+
+
+def admin_name():
+    return os.environ.get("TOOLCHAIN_ADMIN_USER", "admin")
+
+
+def legacy_setup_admin(connection):
+    row = connection.execute("SELECT value FROM meta WHERE key='legacy_admin_setup'").fetchone()
+    return row[0] if row else None
+
+
+def finish_setup(connection):
+    connection.execute("DELETE FROM meta WHERE key='legacy_admin_setup'")
+    connection.execute("INSERT OR IGNORE INTO meta VALUES ('legacy_admin_checked', '1')")
+
+
+def detect_legacy_setup(connection):
+    if connection.execute("SELECT 1 FROM meta WHERE key='legacy_admin_checked'").fetchone():
+        return
+    path = Path(os.environ.get("TOOLCHAIN_LEGACY_ADMIN_PASSWORD_FILE", "/run/credentials/admin-password"))
+    name = admin_name()
+    account = connection.execute("SELECT password FROM users WHERE role='admin' AND enabled=1 AND name=?",
+                                 (name,)).fetchone()
+    if account and path.is_file():
+        initial = path.read_text(encoding="utf-8").rstrip("\r\n")
+        if initial and valid_password(initial, account["password"]):
+            connection.execute("INSERT OR REPLACE INTO meta VALUES ('legacy_admin_setup', ?)", (name,))
+            connection.execute("DELETE FROM sessions WHERE username=?", (name,))
+    connection.execute("INSERT INTO meta VALUES ('legacy_admin_checked', '1')")
 
 
 def check_user(name, password):

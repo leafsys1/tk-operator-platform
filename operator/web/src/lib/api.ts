@@ -1,5 +1,8 @@
 import type { ActionJob, CaseReport, CasesConfirmation, CasesConfirmResult, ChatResult, ChatStreamResult, ChipProfile, ChipSummary, CaseLibrary, ContextSpace, Conversation, DeliveryList, DeliveryRecord, WorkspaceDiff, WorkspaceFileText, WorkspaceInfo, EndpointConf, EndpointProbeResult, ExecutionPlan, FinalizeResult, Host, HostImage, IdeaSearch, Loop, LoopAttempts, LoopAutoRun, LoopAutoRunCancel, LoopBudgetAudit, LoopConfirmResult, LoopConversation, OptimizationAcceptResult, OptimizationConversationResult, OptimizationIdea, OptimizationIdeaRoundCreate, OptimizationRejectResult, OptimizationReport, OptimizationReportDetail, OptimizationReports, OptimizationReportStored, OptimizationReportVerify, OptimizationRoundCreate, OptimizationRoundCreated, OptimizationTargets, OptimizeChatStart, OptimizeEvidence, PerfDiff, Project, Run, RunReport, Savepoint, SavepointDiff, SavepointRestoreResult, ShellResult, SpecVersion, SpecVersionWrite, StageBoard, StageTaskView, Task, TaskDeletePreview, TaskDeleteResult, TaskDetail, TaskDocument, TaskGates, TaskVersionWrite, TaskVersions, UsageReport } from "../types";
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  if (document.documentElement.dataset.toolchainApp === "unified" && init?.method && init.method !== "GET") {
+    throw new Error("归档任务为只读。请在工作台发起新的 dsh 任务。");
+  }
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...init,

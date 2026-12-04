@@ -295,7 +295,7 @@ textarea::placeholder{color:#9db0c2}
 /* ---------- 8. 区块标题 / 工具栏 / 表格 ---------- */
 .section-heading{display:flex;justify-content:space-between;align-items:flex-end;
   gap:15px;margin:0 0 15px}
-.section-heading h2{font-size:18px}
+.section-heading h1{font-size:22px;margin:0}
 .section-heading p{color:var(--muted);font-size:12px;margin:4px 0 0}
 .toolbar{padding:13px 18px;display:flex;justify-content:space-between;align-items:center;
   gap:12px;border-bottom:1px solid var(--line);flex-wrap:wrap}
@@ -345,6 +345,10 @@ textarea::placeholder{color:#9db0c2}
 .status-pill.failed{background:#feecec;color:#c65252}
 .status-pill.pending{background:#eef1f0;color:#78847e}
 .status-pill .bullet{height:6px;width:6px;border-radius:50%;background:currentColor}
+
+.board-name{border:0;background:none;padding:0;text-align:left;font:600 15px/1.45 var(--sans);color:var(--brand)}
+.board-id{display:block;color:var(--muted);font-size:13px}
+.board-phase>span{display:block;width:fit-content}
 
 /* ---------- 9. 语料库 ---------- */
 .taxonomy{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;
@@ -645,3 +649,6 @@ body.dark .pipe-bottom b{color:#c9e8ff}
   color:var(--muted,#5c6b63);padding:4px 9px;border-radius:7px;font-size:12px;cursor:pointer;
   text-decoration:none;transition:.15s}
 .dl-btn.ghost:hover{border-color:var(--accent,#14532d);color:var(--accent,#14532d)}
+
+.managed-action { border: 0; background: none; width: 100%; text-align: left; font: inherit; cursor: pointer; }
+.managed-action[hidden] { display: none; }

@@ -43,7 +43,12 @@ def api(client, endpoint, *args, **kwargs):
 admin, engineer, stranger = browser(), browser(), browser()
 assert b"workbench.js" in call(admin, "/")
 call(admin, "/healthz", status=204)
-call(admin, "/model/", status=401)
+call(admin, "/model/api/jobs", status=401)
+if api(admin, "setup")["required"]:
+    setup_token = Path(os.environ["SMOKE_SETUP_TOKEN_FILE"]).read_text().strip()
+    api(admin, "setup", status=403, method="POST", data={"token": "incorrect", "password": PASS})
+    api(admin, "setup", status=201, method="POST", data={"token": setup_token, "password": PASS})
+assert api(admin, "setup")["required"] is False
 api(admin, "login", status=403, method="POST", data={"name": "admin", "password": PASS},
     origin="https://other.example.test")
 api(admin, "login", method="POST", data={"name": "admin", "password": PASS})
@@ -54,9 +59,9 @@ assert api(admin, "resources?tool=operator")["hosts"] == []
 for name, agent in ((f"engineer-{PID}", engineer), (f"stranger-{PID}", stranger)):
     api(admin, "users", status=201, method="POST", data={"name": name, "password": "fixture-user-password"})
     api(agent, "login", method="POST", data={"name": name, "password": "fixture-user-password"})
-call(engineer, "/operator/", status=403)
+call(engineer, "/operator/api/tasks", status=403)
 assert b"<html" in call(admin, "/model/")
-assert b'id="root"' in call(admin, "/operator/")
+assert b'id="workspace"' in call(admin, "/operator/")
 call(admin, "/model/api/jobs", status=503, method="POST", data={"model": "fixture"})
 api(engineer, "license", status=403)
 with urllib.request.urlopen(FIXTURE + ":8080/inventory", timeout=5) as response:
@@ -65,12 +70,12 @@ fixture_host = FIXTURE.removeprefix("http://")
 
 
 def node(port, cards):
-    return {"name": "node" + str(port), "machine_id": format(port, "032x"), "cards": cards,
+    return {"name": "node" + str(port), "cards": cards,
             "target": {"host": "127.0.0.1", "port": port, "user": "fixture",
                        "host_key": fingerprints[str(port)], "password": "fixture-login-only"},
             "jumps": [{"host": fixture_host, "port": 2222, "user": "fixture",
                        "host_key": fingerprints["2222"], "password": "fixture-login-only"}],
-            "runtimes": {tool: {"image": "fixture:image"} for tool in ("model", "operator")}}
+            "tools": ["model", "operator"]}
 
 
 hosts = api(admin, "hosts", 200, "PUT", [node(2223, "0-3"), node(2224, "0-3")])
@@ -107,7 +112,7 @@ assert probe_result["status"] == "succeeded", probe_result
 assert "fixture-2223" in probe_result["log"] and "fixture-2224" in probe_result["log"]
 print("HTTP_LOGIN_RBAC_CSRF_ZERO_WITHOUT_LICENSE_SIGNED_LIMIT_AND_TWO_HOP_PROBE_OK", flush=True)
 for tool, model, _ in routes:
-    job = api(engineer, "jobs", 202, "POST", {"tool": tool, "task": "并行执行测试命令", "nodes": selections})["id"]
+    job = api(engineer, "jobs", 202, "POST", {"tool": tool, "subject": "fixture/example", "task": "并行执行测试命令", "nodes": selections})["id"]
     api(stranger, f"jobs/{job}", status=404)
     other = "operator" if tool == "model" else "model"
     api(stranger, "jobs", 409, "POST", {"tool": other, "task": "两个工具共享可用卡额度", "nodes": [
@@ -120,3 +125,21 @@ for tool, model, _ in routes:
         assert expected in result["log"], (expected, result)
     assert api(admin, "license")["in_use"] == 0
     print(f"DSH_{tool.upper()}_PARALLEL_TWO_HOSTS_TWO_CARDS_CLEANUP_OK", flush=True)
+
+for tool, _, _ in routes:
+    payload = {"tool": tool, "subject": "fixture/example", "task": "并行执行测试命令", "nodes": selections}
+    repeated = api(engineer, "jobs", 202, "POST", payload)["id"]
+    result = wait_job(engineer, repeated)
+    assert result["status"] == "succeeded" and result["has_package"], result["message"]
+    assert "复现脚本" in result["message"] and "[dsh] 已开始执行" not in result["log"]
+    assert call(engineer, "/control/api/jobs/" + repeated + "/package").startswith(b"PK")
+    print(tool, "REPLAY_WITHOUT_LLM_AND_PACKAGE_OK", flush=True)
+
+if os.environ.get("SMOKE_FIXTURE_NAME"):
+    subprocess.run(["docker", "exec", os.environ["SMOKE_FIXTURE_NAME"], "touch", "/tmp/fixture-fail-one-replay"], check=True)
+    payload = {"tool": "model", "subject": "fixture/example", "task": "并行执行测试命令", "nodes": selections}
+    repaired = api(engineer, "jobs", 202, "POST", payload)["id"]
+    result = wait_job(engineer, repaired)
+    assert result["status"] == "succeeded" and result["has_package"], result["message"]
+    assert "复现失败" in result["log"] and "[dsh] 已开始执行" in result["log"]
+    print("FAILED_REPLAY_AGENT_REPAIR_REVERIFY_OK", flush=True)

@@ -24,7 +24,10 @@ const LIST_CMD = "python3 scripts/import_cases.py --list";
  * 案例**不预置进仓库**：由用户用 `scripts/import_cases.py` 从 zip 导入到本机库目录。
  * 索引可能「损坏」（`index.json` 解析失败）或为空 —— 两种都要有明确空态，别留白页。
  */
-export default function CasePanel({ onOpenTask }: { onOpenTask?: (id: number) => void }) {
+export default function CasePanel({ onOpenTask, onCompose }: {
+  onOpenTask?: (id: number) => void;
+  onCompose?: (name: string) => void;
+}) {
   const [lib, setLib] = useState<CaseLibrary | null>(null);
   const [project, setProject] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
@@ -56,6 +59,10 @@ export default function CasePanel({ onOpenTask }: { onOpenTask?: (id: number) =>
   }, [load]);
 
   const start = async (bundle: string, op: string) => {
+    if (onCompose) {
+      onCompose(op);
+      return;
+    }
     setBusy(`${bundle}/${op}`);
     setErr(null);
     setMsg(null);
@@ -75,6 +82,23 @@ export default function CasePanel({ onOpenTask }: { onOpenTask?: (id: number) =>
       {loading ? "刷新中…" : "刷新"}
     </button>
   );
+
+  if (onCompose) {
+    const bundles = lib?.bundles || [];
+    const cases = bundles.flatMap(b => b.cases.map(c => ({...c, bundle: b.name})));
+    return <section className="card overflow-hidden">
+      <div className="flex items-center justify-between px-4 py-3">
+        <strong>算子案例</strong><span>{bundles.length} 个案例包 · {cases.length} 个算子</span>{refreshBtn}
+      </div>
+      {err || lib?.error ? <p role="alert" className="p-4">案例读取失败，请检查导入记录。</p> :
+        loading ? <p className="p-4">正在读取案例…</p> :
+        cases.length ? <table><thead><tr><th>算子</th><th>场景</th><th>案例包</th><th>目标芯片</th><th>操作</th></tr></thead>
+          <tbody>{cases.map(c => <tr key={c.bundle + "/" + c.op}><td>{c.op}</td><td>{c.scenario}</td>
+            <td>{c.bundle}</td><td>{c.target_chip || "—"}</td><td><button className="btn" disabled={!c.exists}
+              onClick={() => onCompose(c.op)}>发起调优</button></td></tr>)}</tbody></table> :
+          <div className="p-6"><h2>暂无案例</h2><p>导入算子案例包后，可在这里查看用例、目标芯片和适用场景。</p></div>}
+    </section>;
+  }
 
   return (
     <div className="grid gap-4" style={{ maxWidth: 980 }}>

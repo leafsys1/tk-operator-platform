@@ -49,10 +49,12 @@ export default function TaskWorkbench({
   stageView,
   onChanged,
   onOpenTests,
+  readOnly = false,
 }: {
   task: TaskDetail;
   stageView: StageTaskView | null;
   onChanged: () => void;
+  readOnly?: boolean;
   /** 打开测试管理：带上当前任务 id，由 App 决定是否定位到该任务。 */
   onOpenTests?: (taskId: number) => void;
 }) {
@@ -384,12 +386,16 @@ export default function TaskWorkbench({
             evidenceRevision={gateSig}
             onDone={refresh}
             onOpenChat={openChat}
+            readOnly={readOnly}
           />
         </div>
-        <div className="mt-3 text-[11px]" style={{ color: "var(--fg-mute)" }}>
+        {readOnly && <p className="mt-3 text-[11px]" style={{ color: "var(--fg-mute)" }}>
+          归档任务保留原有验证证据。可用上方入口将算子名称带入新的 dsh 任务。
+        </p>}
+        {!readOnly && <div className="mt-3 text-[11px]" style={{ color: "var(--fg-mute)" }}>
           七步：① 开发（跳「对话」）→ ② 编译 → ③ 冒烟 → ④ 正确性 → ⑤ 基准 → ⑥ 采集 → ⑦ 交付；执行前先算 plan 再真执行，
           交付由后端本地打包。每步跑完可点「AI 审查」把 run / 门禁 / 报告入口带进对话；结果见「测试与结果」，台账与交付见「记录与交付」。
-        </div>
+        </div>}
       </div>
 
       {/* 对话：正常在分区内；「放大」用全屏浮层 —— 同一个 ChatPage 实例只换外层容器，不重挂载、不打断 SSE。 */}
