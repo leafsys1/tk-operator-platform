@@ -151,6 +151,32 @@ class Job:
             self.announce(remote, str(exc))
             return False
 
+    def model_source(self, remote, subject, category):
+        base = Path(self.config["models_root"])
+        safe_name = subject.replace("/", "__")
+        rc, root = remote.command(["realpath", "-e", str(base)], timeout=8)
+        if rc or not root.strip().startswith("/"):
+            return None
+        root = Path(root.strip())
+        candidates = [base / subject, base / safe_name]
+        if re.fullmatch(r"[a-zA-Z0-9_-]+", category):
+            candidates.append(base / category / safe_name)
+        for directory in candidates:
+            rc, path = remote.command(["realpath", "-e", str(directory)], timeout=8)
+            resolved = Path(path.strip())
+            if rc == 0 and resolved.is_relative_to(root) and resolved != root:
+                return str(resolved)
+        rc, listing = remote.command(["find", str(root), "-mindepth", "2", "-maxdepth", "2",
+                                      "-type", "d", "-name", safe_name, "-print"], timeout=12)
+        if rc:
+            return None
+        matches = [Path(line) for line in listing.splitlines() if line.startswith(str(root) + "/")]
+        matches = [match for match in matches if len(match.relative_to(root).parts) == 2
+                   and not match.relative_to(root).parts[0].startswith(("_", "."))]
+        if len(matches) == 1:
+            return str(matches[0])
+        return None
+
     def prepare(self, remote):
         if CANCEL.is_set() or time.time() >= self.config["deadline"]:
             return False
@@ -161,20 +187,9 @@ class Job:
             recipe = self.config.get("recipe") or {}
             subject = self.config.get("subject", "")
             if self.config["tool"] == "model" and re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", subject):
-                base = Path(self.config["models_root"])
-                safe_name = subject.replace("/", "__")
-                candidates = [base / subject, base / safe_name]
-                category = recipe.get("category") or ""
-                if re.fullmatch(r"[a-zA-Z0-9_-]+", category):
-                    candidates.append(base / category / safe_name)
-                rc, root = remote.command(["realpath", "-e", str(base)], timeout=8)
-                if rc == 0 and root.strip().startswith("/"):
-                    for directory in candidates:
-                        rc, path = remote.command(["realpath", "-e", str(directory)], timeout=8)
-                        resolved = Path(path.strip())
-                        if rc == 0 and resolved.is_relative_to(root.strip()) and resolved != Path(root.strip()):
-                            remote.node["runtime"]["source"] = str(resolved)
-                            break
+                source = self.model_source(remote, subject, recipe.get("category") or "")
+                if source is not None:
+                    remote.node["runtime"]["source"] = source
             images = environments.choices(remote, self.config["task"], self.config["tool"],
                                           self.config.get("image_catalog", {}), preferred_image=recipe.get("image"))
             for info in images:
@@ -253,7 +268,8 @@ class Job:
             return "cancelled", "任务已取消"
         environments_used = [self.environments[i] for i in range(len(self.remotes))]
         recipe = self.config.get("recipe")
-        if recipe and (recipe.get("source") == "historical" or recipe.get("environments") == environments_used):
+        if recipe and (recipe.get("source") == "historical"
+                       or reproduction.matches_environments(recipe.get("environments"), environments_used)):
             try:
                 if recipe.get("image") and any(info["image"] != recipe["image"] for info in environments_used):
                     raise ValueError("目标机缺少旧交付包已验证的镜像")
@@ -267,6 +283,9 @@ class Job:
             except (ValueError, RemoteError, OSError) as exc:
                 self.config["replay_error"] = str(exc)[-2400:]
                 self.log.write("复现失败，转入 Agent 适配：" + self.config["replay_error"] + "\n")
+        elif recipe:
+            self.config["replay_error"] = "运行环境与已验证交付包不匹配"
+            self.log.write(self.config["replay_error"] + "，转入 Agent 适配\n")
         if self.config.get("subject"):
             self.log.write("启动 Agent 工作流，要求提交可独立复验的脚本包\n")
         with Broker(str(WORK / "compute.sock"), Compute) as broker, ThreadingHTTPServer(
@@ -370,9 +389,15 @@ def run_agent(config, port, log):
         previous.mkdir()
         import base64
         for name, encoded in config["recipe"]["files"].items():
+            if not reproduction.valid_file_name(name):
+                raise ValueError("无效复现文件名")
             path = previous / name
+            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             path.write_bytes(base64.b64decode(encoded))
             path.chmod(0o444)
+        for directory in previous.rglob("*"):
+            if directory.is_dir():
+                directory.chmod(0o555)
         previous.chmod(0o555)
         prompt += "\n可以从 previous-delivery/ 检查并修复已记录的复现入口。"
     home.chmod(0o711)

@@ -51,6 +51,28 @@ def test_historical_lookup_uses_manifest_subject(tmp_path):
     assert recipe["image"] == saved_image
 
 
+def test_collect_and_replay_nested_operator_package(tmp_path):
+    source = tmp_path / "source"
+    (source / "ops" / "kernels").mkdir(parents=True)
+    (source / "ops" / "kernels" / "add.txt").write_text("npu fixture\n")
+    (source / "ops" / "empty.txt").touch()
+    (source / "reproduce.sh").write_text("set -eu\ntest -f ops/empty.txt\ngrep -Fx 'npu fixture' ops/kernels/add.txt\n")
+    files = reproduction.collect(source)
+    assert set(files) == {"reproduce.sh", "ops/empty.txt", "ops/kernels/add.txt"}
+    assert "npu fixture" in reproduction.replay(ContainerShell(tmp_path), {"files": files},
+                                                time.time() + 15, threading.Event())
+    (source / "ops" / "link.txt").symlink_to(tmp_path / "unrelated")
+    with pytest.raises(ValueError, match="只接受普通文件和目录"):
+        reproduction.collect(source)
+
+
+def test_environment_matching_ignores_card_ordinal_and_image_alias():
+    original = [{"cards": [0], "image": "same-image", "tag": "image:original", "source": "/same"}]
+    assert reproduction.matches_environments(original, [original[0] | {"cards":[3], "tag":"other-alias"}])
+    assert not reproduction.matches_environments(original, [original[0] | {"cards":[0,3]}])
+    assert not reproduction.matches_environments(original, [original[0] | {"image":"other-image"}])
+
+
 def test_historical_image_beats_generic_local_image_without_pull():
     saved_image = "sha256:" + "a"*64
 

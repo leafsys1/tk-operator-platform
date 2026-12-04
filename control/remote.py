@@ -174,7 +174,10 @@ class Remote:
         if self.uses_metax:
             args += self.metax_devices(cards)
         else:
-            args += ["--env", f"ASCEND_RT_VISIBLE_DEVICES={number_list}"]
+            # The container sees only the mapped devices, numbered from zero.
+            logical_cards = ",".join(map(str, range(len(cards))))
+            args += ["--env", f"ASCEND_RT_VISIBLE_DEVICES={logical_cards}",
+                     "--env", f"TOOLCHAIN_ASCEND_HOST_DEVICES={number_list}"]
             devices = [*[f"/dev/davinci{card}" for card in cards],
                        "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
             rc, output = self.command(["stat", "-c", "%g", *devices], timeout=8)

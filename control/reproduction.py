@@ -13,10 +13,25 @@ from pathlib import Path
 from . import store
 
 MAX_BYTES = 512 * 1024
+MAX_ENTRIES = 128
+
+
+def valid_file_name(name):
+    parts = name.split("/")
+    return len(parts) <= 6 and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", part)
+                                   for part in parts)
 
 
 def key(username, config, tool, task):
     return hashlib.sha256(store.encode([username, tool, config.get("subject")]).encode()).hexdigest()
+
+
+def matches_environments(previous, current):
+    def normalized(environments):
+        return [{k: v for k, v in item.items() if k not in ("tag", "cards")}
+                | {"card_count": len(item.get("cards", []))} for item in environments]
+
+    return isinstance(previous, list) and all(isinstance(item, dict) for item in previous) and normalized(previous) == normalized(current)
 
 
 def collect(folder):
@@ -26,19 +41,36 @@ def collect(folder):
         return {}
     files = {}
     remaining = MAX_BYTES
-    try:
-        for name in os.listdir(directory):
-            if len(files) >= 32 or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", name):
+    entries = 0
+
+    def read_folder(parent, prefix=""):
+        nonlocal remaining, entries
+        for name in sorted(os.listdir(parent)):
+            relative = prefix + name
+            entries += 1
+            if entries > MAX_ENTRIES or not valid_file_name(relative):
                 raise ValueError("交付包文件数量或名称无效")
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    read_folder(child, relative + "/")
+                finally:
+                    os.close(child)
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError("交付包只接受普通文件和目录")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as file:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise ValueError("交付包只接受普通文件")
+                    raise ValueError("交付包只接受普通文件和目录")
                 data = file.read(remaining + 1)
                 remaining -= len(data)
                 if remaining < 0:
                     raise ValueError("复现脚本包超出大小限制")
-                files[name] = base64.b64encode(data).decode()
+                files[relative] = base64.b64encode(data).decode()
+    try:
+        read_folder(directory)
     finally:
         os.close(directory)
     return files if "reproduce.sh" in files else {}
@@ -101,13 +133,20 @@ def replay(remote, package, deadline, cancel):
         if rc:
             raise ValueError(msg[-2400:] or f"退出码 {rc}")
         return msg
+    files = package["files"]
+    if not all(valid_file_name(name) for name in files):
+        raise ValueError("无效复现文件名")
     run("mkdir -- " + folder)
-    for name, data in package["files"].items():
-        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", name):
-            raise ValueError("无效复现文件名")
+    directories = sorted({name.rsplit("/", 1)[0] for name in files if "/" in name})
+    for directory in directories:
+        run("mkdir -p -- " + shlex.quote(f"{folder}/{directory}"))
+    for name, data in files.items():
+        destination = shlex.quote(f"{folder}/{name}")
+        if not data:
+            run(f": > {destination}")
         for start in range(0, len(data), 18000):
             chunk = data[start:start+18000]
-            run(f"printf %s {shlex.quote(chunk)} | base64 -d >> {folder}/{name}")
+            run(f"printf %s {shlex.quote(chunk)} | base64 -d >> {destination}")
     return run(f"cd {folder} && bash reproduce.sh")
 
 
