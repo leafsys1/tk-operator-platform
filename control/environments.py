@@ -31,7 +31,8 @@ def choices(remote, task, tool, catalog, preferred_image=None):
         raise ValueError("镜像目录格式错误")
     pinned = [preferred_image] if preferred_image and re.fullmatch(r"sha256:[0-9a-f]{64}", preferred_image) else []
     seen = set()
-    for name in dict.fromkeys([*pinned, *candidates, *approved]):
+    preferred = [configured] if configured else []
+    for name in dict.fromkeys([*pinned, *preferred, *candidates, *approved]):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,254}", name):
             continue
         inspect = ["docker", "image", "inspect", "--format", "{{.Os}} {{.Architecture}} {{.Id}}", name]
@@ -52,6 +53,8 @@ def choices(remote, task, tool, catalog, preferred_image=None):
             check = "command -v bash >/dev/null && command -v flock >/dev/null"
             if tool == "model":
                 check += " && python3 -c 'import importlib.util; assert importlib.util.find_spec(\"torch\")'"
+            if tool == "operator" and vendor == "ascend":
+                check += """ && python3 -c 'import os; pid=os.posix_spawn("/bin/true",["true"],os.environ); assert os.waitpid(pid,0)[1]==0'"""
             if remote.command(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
                                "--security-opt", "no-new-privileges:true", "--entrypoint", "/bin/sh",
                                parts[2].removeprefix("sha256:"), "-c", check], timeout=30)[0]:

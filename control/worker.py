@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import selectors
 import signal
 import socketserver
@@ -201,6 +202,9 @@ class Job:
                 self.announce(remote, f"环境 {info['architecture']} · {info['accelerator']} · {info['tag']} · {info['image']}")
                 try:
                     remote.prepare(max(30, self.config["deadline"] - int(time.time()) + 30))
+                    if (self.config["tool"] == "model" and info["accelerator"] == "ascend"
+                            and info["image"] != recipe.get("image")):
+                        self.check_ascend_runtime(remote)
                 except ContainerStartError as exc:
                     self.announce(remote, str(exc))
                     if not remote.cleanup():
@@ -213,6 +217,20 @@ class Job:
         except (OSError, ValueError, RemoteError) as exc:
             self.announce(remote, str(exc))
             return False
+
+    def check_ascend_runtime(self, remote):
+        check = ("import torch, torch_npu; result=torch.ones(1,device='npu:0'); "
+                 "torch.npu.synchronize(); assert result.cpu().item()==1")
+        command = ("if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then "
+                   "source /usr/local/Ascend/ascend-toolkit/set_env.sh; fi; "
+                   "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -c " + shlex.quote(check))
+        try:
+            rc, output = remote.run(command, max(1, min(90, self.config["deadline"] - time.time())), CANCEL)
+        except RemoteError as exc:
+            raise ContainerStartError("镜像昇腾运行时自检失败：" + str(exc)) from exc
+        if rc:
+            raise ContainerStartError("镜像昇腾运行时自检失败：\n" + output[-1200:])
+        self.announce(remote, "昇腾运行时自检通过")
 
     def dispatch(self, node, command):
         if node == "list":
