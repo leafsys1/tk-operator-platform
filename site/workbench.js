@@ -592,20 +592,58 @@ async function toolPage(tool, version, initialJob) {
 function hopEditor(initial = {}, title = "目标机") {
   const section = node("fieldset");
   section.append(node("legend", title));
+  const privateKey = field("粘贴 SSH 私钥", "hop-key", {
+    multiline: 2, placeholder: initial.host ? "留空保留原凭据" : "粘贴包含 BEGIN 和 END 的全文",
+  });
+  const pastedKey = privateKey.querySelector("textarea");
+  pastedKey.spellcheck = false;
+  pastedKey.setAttribute("autocomplete", "off");
+  const keyFile = field("SSH 私钥文件", "", {type: "file"});
+  const fileInput = keyFile.querySelector("input");
+  fileInput.removeAttribute("name");
+  const fileControls = node("div", undefined, "hop-key-file");
+  const clear = button("清除文件", () => {
+    fileInput.value = "";
+    clear.hidden = true;
+    fileInput.focus();
+  });
+  clear.hidden = true;
+  fileInput.addEventListener("change", () => { clear.hidden = !fileInput.files.length; });
+  fileControls.append(keyFile, clear);
+  const keyFields = node("div", undefined, "hop-key-fields");
+  keyFields.append(fileControls, privateKey, node("p", "选择文件、粘贴未加密私钥或填写 SSH 密码，三选一。", "field-help"));
   section.append(fields(
     field("主机地址", "hop-host", {value: initial.host, required: true}),
     field("SSH 端口", "hop-port", {value: initial.port || 22, type: "number", required: true}),
     field("SSH 用户", "hop-user", {value: initial.user, required: true}),
     field("SSH 主机指纹", "hop-fp", {value: initial.host_key, placeholder: "SHA256:…", required: true}),
     field("SSH 密码", "hop-password", {type: "password", placeholder: initial.host ? "留空保留原凭据" : ""}),
-    field("SSH 私钥", "hop-key", {multiline: 2, placeholder: initial.host ? "留空保留原凭据" : "与密码二选一"}),
+    keyFields,
   ));
-  function values() {
+  async function values() {
     const value = name => section.querySelector("[name=hop-" + name + "]").value.trim();
+    const host = value("host");
+    const address = {host, port: Number(value("port")), user: value("user"), host_key: value("fp")};
     const password = section.querySelector("[name=hop-password]").value;
+    const file = fileInput.files[0];
+    let key = pastedKey.value.trim();
+    const context = title + " " + host + "：";
+    if ([password, file, key].filter(Boolean).length > 1) {
+      throw new Error(context + "SSH 密码、私钥文件和粘贴的私钥只能使用一种。");
+    }
+    if (file) {
+      if (file.size > 32768) throw new Error(context + "私钥文件不能超过 32 KiB。");
+      try { key = (await file.text()).trim(); }
+      catch { throw new Error(context + "无法读取私钥文件，请重新选择。"); }
+      const header = key.match(/^-----BEGIN ((?:OPENSSH |RSA |EC )?PRIVATE KEY)-----\r?\n/);
+      if (!header || !key.endsWith("\n-----END " + header[1] + "-----")) {
+        throw new Error(context + "请选择 OpenSSH 或 PEM 格式的 SSH 私钥文件。");
+      }
+    }
+    key = key.replace(/\r\n/g, "\n");
+    if (key.length >= 32768) throw new Error(context + "私钥内容不能超过 32767 个字符。");
     return {
-      host: value("host"), port: Number(value("port")), user: value("user"), host_key: value("fp"),
-      ...(password && {password}), ...(value("key") && {private_key: value("key") + "\n"}),
+      ...address, ...(password && {password}), ...(key && {private_key: key + "\n"}),
     };
   }
   return {section, values};
@@ -646,13 +684,14 @@ function hostEditor(initial = {}) {
   }
   section.append(permitted);
   function input(wrapper) { return wrapper.querySelector("input,select").value.trim(); }
-  function values() {
-    return {
+  async function values() {
+    const config = {
       ...(initial.id && {id: initial.id}), name: input(name), cards: input(cards),
       ...(initial.id && {machine_id: initial.machine_id, accelerator: initial.accelerator}),
-      target: target.values(), jumps: jumps.map(jump => jump.values()),
       tools: [...permissions].filter(([, check]) => check.checked).map(([tool]) => tool),
     };
+    const [targetConfig, ...jumpConfigs] = await Promise.all([target, ...jumps].map(hop => hop.values()));
+    return {...config, target: targetConfig, jumps: jumpConfigs};
   }
   return {section, values};
 }
@@ -763,7 +802,8 @@ const adminPages = {
     form.append(editors, button("添加一台算力", () => add({})));
     formSubmit(form, "保存这一批算力", async () => {
       if (!entries.length) throw new Error("请先添加或编辑算力");
-      await api("hosts", "PUT", entries.map(editor => editor.values()));
+      const hosts = await Promise.all(entries.map(editor => editor.values()));
+      await api("hosts", "PUT", hosts);
       await openView("hosts");
     });
     edit.body.append(form);

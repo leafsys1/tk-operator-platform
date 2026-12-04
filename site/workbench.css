@@ -152,6 +152,11 @@ pre { background: #191c2e; color: #f1f2fa; padding: 1rem; border-radius: 8px; ma
 .interval { max-width: 13rem; }
 .host-editor fieldset { border: 1px solid var(--line); border-radius: 8px; padding: .8rem; margin: .7rem 0; min-width: 0; }
 .host-editor legend { font-weight: 650; }
+.hop-key-fields { min-width: 0; }
+.hop-key-file { display: flex; flex-wrap: wrap; align-items: end; gap: .4rem; margin-bottom: .75rem; }
+.hop-key-file label { flex: 1 1 100%; min-width: 0; margin: 0; }
+.hop-key-file input::file-selector-button { color: var(--lavender-strong); cursor: pointer; margin-right: .45rem; }
+.hop-key-fields .field-help { margin-bottom: 0; }
 .mono { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
 @media (max-width: 800px) {
   .workspace { grid-template-columns: 1fr; gap: 1rem; padding: 1rem; }

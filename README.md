@@ -10,10 +10,10 @@
 
 ## Docker 部署
 
-以下命令部署 Docker Hub 发布的 1.1.7 镜像（`linux/amd64`）。控制台主机需要 Docker Engine 和 Docker Compose，算力主机需要 Docker 及对应的 CANN 或 MACA 镜像。
+以下命令部署 Docker Hub 发布的 1.1.8 镜像（`linux/amd64`）。控制台主机需要 Docker Engine 和 Docker Compose，算力主机需要 Docker 及对应的 CANN 或 MACA 镜像。
 
 ```bash
-git clone --branch v1.1.7 https://github.com/leafsys1/tk-operator-platform.git
+git clone --branch v1.1.8 https://github.com/leafsys1/tk-operator-platform.git
 cd tk-operator-platform
 
 sudo install -d -m 0700 state secrets
@@ -37,6 +37,7 @@ Compose 启动独立的 Web 服务和调度器。调度器读取部署机的 Doc
 1. 在 **账号管理** 创建普通用户或其他管理员，管理登录权限。
 2. 在 **模型供应商** 分别配置模型适配和算子任务的 API 地址、模型 ID、协议和密钥。支持 OpenAI Chat Completions 与 Anthropic Messages 兼容接口。
 3. 在 **算力资源池** 批量登记机器。填写机器标识、SSH 目标与按顺序排列的跳板机，每段分别配置密码或私钥及 SHA-256 主机指纹。按设备索引配置范围，例如 `0-3,6`，并勾选可使用该算力的模块。任务启动时检查 CPU 架构、加速栈、本地镜像和基础依赖，选择兼容镜像并部署任务容器。部署方可通过 `TOOLCHAIN_IMAGE_CATALOG` 提供按「加速器/架构/模块」索引的受信镜像列表，远程拉取条目使用完整 SHA-256 镜像摘要。
+   目标机和每台跳板机均可选择未加密的 OpenSSH 或 PEM 私钥文件（不超过 32 KiB）、粘贴私钥全文或填写 SSH 密码。每一跳选择一种方式。编辑时，连接信息未改且凭据留空会保留已有凭据。
 4. 管理员导入有效 License 后，用户可在任务页面选择一台或多台计算机及各自的设备。调度器为两个工作台统一分配额度和预留设备。任务完成后可在页面查看远程退出码、执行输出和清理结果。
 
 昇腾按 `/dev/davinciN` 设备编号登记。沐曦按 `mx-smi -L` 的 GPU 索引登记，运行时通过 PCI 地址定位该设备的 DRM 节点。计算机应预置任务依赖和可写的专用工作目录，可用 `TOOLCHAIN_REMOTE_ROOT` 指定。跨机训练或推理还需要部署方配置节点间网络和对应的运行镜像。
