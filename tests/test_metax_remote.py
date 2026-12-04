@@ -3,6 +3,34 @@ import pytest
 from control.remote import Remote, RemoteError
 
 
+def test_container_start_uses_full_local_image_id_on_legacy_docker(monkeypatch):
+    image_id = "a" * 64
+    node = {"cards": [0], "runtime": {"image": "sha256:" + image_id, "network": "bridge", "source": ""}}
+    remote = Remote(node, "test", 0, 1, "/data/toolchain/test")
+    calls = []
+
+    def command(args, timeout):
+        calls.append(args)
+        if args[:2] == ["bash", "-c"]:
+            script = args[2]
+            if "--pull" in script:
+                return 125, "unknown flag: --pull"
+            assert f' "${{mounts[@]}}" {image_id} -c ' in script
+            assert "--device /dev/davinci0" in script
+            return 0, "fixture-container-id"
+        assert args == ["docker", "logs", remote.name]
+        return 0, "TK_NPU_LEASE_READY"
+
+    monkeypatch.setattr(remote, "command", command)
+    remote.prepare(60)
+    assert len(calls) == 2
+
+    node["runtime"]["image"] = "mutable:latest"
+    with pytest.raises(RemoteError, match="已校验的本地镜像 ID"):
+        remote.prepare(60)
+    assert len(calls) == 2
+
+
 def test_metax_exposes_only_selected_pci_nodes(monkeypatch):
     remote = Remote({"accelerator": "metax"}, "test", 0, 1, "/data/toolchain/test")
     records = {

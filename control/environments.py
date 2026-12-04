@@ -47,7 +47,7 @@ def resolve(remote, task, tool, catalog):
                 check += " && python3 -c 'import importlib.util; assert importlib.util.find_spec(\"torch\")'"
             if remote.command(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
                                "--security-opt", "no-new-privileges:true", "--entrypoint", "/bin/sh",
-                               parts[2], "-c", check], timeout=30)[0]:
+                               parts[2].removeprefix("sha256:"), "-c", check], timeout=30)[0]:
                 continue
             runtime["image"] = parts[2]
             return {"architecture": arch, "accelerator": vendor, "driver": version, "image": parts[2], "tag": name}

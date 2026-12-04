@@ -156,8 +156,11 @@ class Remote:
     def prepare(self, ttl):
         cards = self.node["cards"]
         runtime = self.node["runtime"]
+        image = re.fullmatch(r"sha256:([0-9a-f]{64})", runtime["image"])
+        if not image:
+            raise RemoteError("远程容器需要已校验的本地镜像 ID")
         number_list = ",".join(str(card) for card in cards)
-        args = ["docker", "run", "--detach", "--rm", "--pull=never", "--init",
+        args = ["docker", "run", "--detach", "--rm", "--init",
                 "--name", self.name, "--label", "io.tiankuan.toolchain.remote=1",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                 "--network", runtime["network"], "--pids-limit", "1024", "--shm-size", "1g",
@@ -193,7 +196,8 @@ class Remote:
             + shlex.join(["mkdir", "-p", self.workspace]) + "; "
             + shlex.join(["touch", *[f"{self.root}/.locks/dev{card}.lock" for card in cards]]) + "; "
             + optional_mounts + "\n"
-            + shlex.join(args) + ' "${mounts[@]}" ' + shlex.join([runtime["image"], "-c", keep])
+            # Docker can resolve a full bare image ID locally but cannot pull it as a repository name.
+            + shlex.join(args) + ' "${mounts[@]}" ' + shlex.join([image[1], "-c", keep])
         )
         rc, output = self.command(["bash", "-c", start], timeout=45)
         if rc:
