@@ -1,6 +1,6 @@
 services:
   web:
-    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.8}
+    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.9}
     build:
       context: .
       dockerfile: container/Dockerfile
@@ -26,7 +26,7 @@ services:
       timeout: 5s
       retries: 5
   runner:
-    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.8}
+    image: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.9}
     command: [python, -m, control.runner]
     restart: unless-stopped
     init: true
@@ -36,7 +36,7 @@ services:
     network_mode: none
     environment:
       TOOLCHAIN_HOST_STATE: ${TOOLCHAIN_HOST_STATE:?set an absolute TOOLCHAIN_HOST_STATE}
-      TOOLCHAIN_IMAGE: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.8}
+      TOOLCHAIN_IMAGE: ${TOOLCHAIN_IMAGE:-leafsys1/tk-operator-platform:1.1.9}
       TOOLCHAIN_REMOTE_ROOT: ${TOOLCHAIN_REMOTE_ROOT:-/data/toolchain/jobs}
       TOOLCHAIN_MODEL_ROOT: ${TOOLCHAIN_MODEL_ROOT:-/data/toolchain/models}
       TOOLCHAIN_IMAGE_CATALOG: ${TOOLCHAIN_IMAGE_CATALOG:-}

@@ -96,7 +96,16 @@ try {
     }
     const modelDoc = "document.querySelector('[data-module=model]')?.shadowRoot";
     const operatorDoc = "document.querySelector('[data-module=operator]')?.shadowRoot";
+    async function chooseWorkspace(tool) {
+      await evalJS(`(() => {
+        const switcher = document.getElementById('workspace-tool');
+        if (switcher.value === "${tool}") return;
+        switcher.value = "${tool}";
+        switcher.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+    }
     async function go(tool, section) {
+      if (["model","operator"].includes(tool)) await chooseWorkspace(tool);
       await evalJS(`document.querySelector('#nav button[data-view="${tool}"][data-section="${section}"]').click(); true`);
     }
     async function modelPage(route, page) {
@@ -111,6 +120,9 @@ try {
       })()`));
     }
     await modelPage("overview","overview");
+    if (!await evalJS("document.querySelector('#workspace-tool').value === 'model' && !document.querySelector('#nav [data-view=operator]')")) {
+      throw Error("模型工作台导航混入算子入口");
+    }
     await until(() => evalJS(`!!${modelDoc}.querySelector('#pipeline-list .pipe-step')`));
     if (await evalJS(`!!${modelDoc}.querySelector('#migration-form,#task-rows,#catalog-search,#deliv-search')`)) throw Error("总览混入其他页面");
     if (!await evalJS(`(() => {
@@ -240,6 +252,9 @@ try {
     }
     await go("operator","overview");
     await until(() => evalJS(`${operatorDoc}?.querySelector('main h1')?.textContent.trim() === '算子任务'`));
+    if (!await evalJS("document.querySelector('#workspace-tool').value === 'operator' && !document.querySelector('#nav [data-view=model]')")) {
+      throw Error("算子工作台导航混入模型入口");
+    }
     await screenshot("operator-list");
     await evalJS(`${operatorDoc}.querySelector('.operator-filters .btn-primary').click();true`);
     await until(() => evalJS("location.hash === '#operator/create' && !!document.querySelector('#view .device-list')"));
@@ -250,6 +265,12 @@ try {
     await until(() => evalJS("!!document.querySelector('#view .resource-summary')"));
     await go("users","overview");
     await until(() => evalJS("document.querySelector('#view').textContent.includes('创建账号')"));
+    await chooseWorkspace("model");
+    await modelPage("overview","overview");
+    await evalJS("history.back(); true");
+    await until(() => evalJS("location.hash === '#users' && document.querySelector('#workspace-tool')?.value === 'operator' && !document.querySelector('#nav [data-view=model]')"));
+    await call("Page.reload", {ignoreCache:true});
+    await until(() => evalJS("document.querySelector('#view').textContent.includes('创建账号') && document.querySelector('#workspace-tool')?.value === 'operator'"));
     await go("providers","overview");
     await until(() => evalJS("document.querySelector('#path-page').textContent === '模型供应商' && !!document.querySelector('#view [name=url]')"));
     await go("license","overview");

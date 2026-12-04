@@ -4,6 +4,17 @@ import {badge, button, collection, dateText, drawer, node, panel, statusLabel, t
 const byId = id => document.getElementById(id);
 const view = byId("view");
 const tools = {model: "模型适配", operator: "算子任务"};
+const workspaceTool = byId("workspace-tool");
+for (const [value, label] of Object.entries(tools)) {
+  const option = node("option", label);
+  option.value = value;
+  workspaceTool.append(option);
+}
+workspaceTool.addEventListener("change", () => {
+  const mobileNavWasOpen = byId("workspace").hasAttribute("data-nav-open");
+  void openView(workspaceTool.value);
+  if (mobileNavWasOpen) byId("nav-toggle").focus();
+});
 const management = new Set(["hosts", "providers", "usage", "users", "license"]);
 const modules = new Map();
 let activeModule;
@@ -136,8 +147,8 @@ function workspace(who) {
   byId("account").hidden = false;
   byId("avatar").textContent = Array.from(who.name)[0].toUpperCase();
   byId("account-name").replaceChildren(node("strong", who.name), node("small", who.role === "admin" ? "管理员" : "用户"));
-  for (const item of byId("nav").querySelectorAll("[data-admin]")) item.hidden = who.role !== "admin";
-  buildNavigation();
+  workspaceTool.value = "model";
+  byId("nav").replaceChildren();
   openView(...requestedRoute());
 }
 
@@ -228,9 +239,9 @@ document.addEventListener("focusin", event => {
 function buildNavigation() {
   const nav = byId("nav");
   nav.replaceChildren();
-  for (const [group, title] of [["model","模型适配"],["operator","算子任务"],["management","平台管理"]]) {
-    if (group === "management" && account.role !== "admin") continue;
-    nav.append(node("div", title, "nav-group"));
+  const groups = account.role === "admin" ? [workspaceTool.value, "management"] : [workspaceTool.value];
+  for (const group of groups) {
+    if (group === "management") nav.append(node("div", "平台管理", "nav-group"));
     for (const [key, label] of Object.entries(sections[group])) {
       if (group !== "management" && account.role !== "admin" && !["overview","create","records"].includes(key)) continue;
       const item = node("button");
@@ -394,8 +405,16 @@ async function openView(next, tab = "overview", job = null, draft = {}) {
   const product = Object.hasOwn(tools, next);
   const embedded = product && account.role === "admin" && !["create","records"].includes(tab);
   const hash = "#" + next + (product ? "/" + tab : "");
-  if (location.hash !== hash) history.pushState(null, "", hash);
-  for (const button of byId("nav").querySelectorAll("button")) {
+  const sameRoute = location.hash === hash;
+  const savedTool = sameRoute && history.state?.workspaceTool;
+  const selected = product ? next : Object.hasOwn(tools, savedTool) ? savedTool : workspaceTool.value;
+  const state = {workspaceTool: selected};
+  if (!sameRoute) history.pushState(state, "", hash);
+  else if (savedTool !== selected) history.replaceState(state, "", hash);
+  const nav = byId("nav");
+  workspaceTool.value = selected;
+  if (nav.firstElementChild?.dataset.view !== selected) buildNavigation();
+  for (const button of nav.querySelectorAll("button")) {
     const active = button.dataset.view === next && (!product || button.dataset.section === tab);
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
