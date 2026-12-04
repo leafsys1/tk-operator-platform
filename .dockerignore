@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!app.py
+!web/
+!web/app.js
+!web/style.css
+!web/index.html
+!web/logo.png

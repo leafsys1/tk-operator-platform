@@ -1,0 +1,21 @@
+services:
+  issuer:
+    image: tk-license-issuer:1.0.1
+    build: .
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    command: ["--host", "${ISSUER_BIND_IP:?set the private interface IP}", "--port", "${ISSUER_PORT:-18443}"]
+    environment:
+      ISSUER_ORIGIN: "${ISSUER_ORIGIN:?set the full HTTPS origin}"
+      ISSUER_NETWORK: "${ISSUER_NETWORK:?set comma-separated client CIDRs}"
+    volumes:
+      - "./keys:/issuer-keys:ro"
+      - "./state:/issuer-state"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=8m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    pids_limit: 100

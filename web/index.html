@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>许可签发台 · 天宽</title><link rel="stylesheet" href="/assets/style.css"><script type="module" src="/assets/app.js"></script></head><body>
+<header class="bar"><div class="brand"><img src="/assets/logo.png" alt="天宽"><strong>许可签发台</strong></div><div id="account" hidden><span>签发管理员</span><button id="logout">退出</button></div></header>
+<main><p id="boot" role="status">正在连接签发服务…</p>
+<section id="entry" class="entry panel" hidden><h1 id="entry-title"></h1><form id="auth"><label id="code-field" hidden>一次性初始化码<input name="code" autocomplete="one-time-code"></label><p id="setup-help" class="hint" hidden>在签发服务部署目录运行 <code>docker compose exec issuer cat /issuer-keys/setup-code</code>。</p><label id="password-label"><span>管理员密码</span><input name="password" type="password" required></label><label id="confirm-field" hidden>确认密码<input name="confirm" type="password" autocomplete="new-password"></label><button class="primary" id="auth-submit"></button><p class="notice" role="status"></p></form></section>
+<div id="console" hidden><nav aria-label="签发管理"><button data-tab="issue">签发许可</button><button data-tab="history">签发记录</button></nav>
+<section id="issue"><h1>签发许可</h1><div class="columns"><form id="issue-form" class="panel"><h2>授权信息</h2>
+<label>客户名称<input name="customer" maxlength="100" placeholder="客户或项目名称" required></label>
+<label>安装标识<input name="installation" class="mono" placeholder="32 位安装标识" pattern="[a-fA-F0-9]{32}" maxlength="32" required></label>
+<p class="hint">从客户工具链的「平台管理 → License 授权」复制。</p>
+<div class="pair"><label>授权卡数<input type="number" name="cards" min="1" max="65536" step="1" placeholder="1–65536" required></label><label>到期日（北京时间）<input type="date" name="expiry" required></label></div>
+<button class="primary" type="submit">签发并生成文件</button><p class="notice" role="status"></p></form>
+<aside class="panel preview"><h2>授权预览</h2><div class="metric"><strong id="preview-cards">—</strong><span>张共享授权卡</span></div><dl><dt>授权产品</dt><dd>算力调优工具链</dd><dt>使用范围</dt><dd>模型适配、算子任务</dd><dt>客户</dt><dd id="preview-customer">—</dd><dt>截止时间</dt><dd id="preview-expiry">—</dd></dl><p>续期或扩容时，使用客户原安装标识，填写新的总卡数。</p></aside></div></section>
+<section id="history" hidden><h1>签发记录</h1><div class="panel"><form id="search"><input type="search" aria-label="搜索客户名称或安装标识" placeholder="客户名称或安装标识" maxlength="100"><button>查询</button></form><p id="history-status" role="status"></p><div class="scroll"><table><thead><tr><th>客户 / 安装标识</th><th>授权卡数</th><th>到期日</th><th>签发时间（北京）</th><th>文件</th></tr></thead><tbody id="rows"></tbody></table></div><footer><span id="total"></span><div><button id="previous">上一页</button><button id="next">下一页</button></div></footer></div></section></div>
+</main></body></html>
