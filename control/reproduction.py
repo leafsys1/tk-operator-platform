@@ -64,6 +64,7 @@ def historical(subject, folder):
         if "entry.py" not in files:
             continue
         run_sh = base64.b64decode(files.get("run.sh", "")).decode("utf-8", errors="replace")
+        image = re.search(r'^IMAGE="\$\{IMAGE:-(sha256:[0-9a-f]{64})\}"$', run_sh, re.M)
         match = re.search(r'^ENTRY_ARGS="\$\{ENTRY_ARGS:-(.*?)\}"$', run_sh, re.M)
         entry_args = shlex.join(shlex.split(match[1])) if match else ""
         model = shlex.quote(subject.replace("/", "__"))
@@ -74,11 +75,21 @@ test -f "$weights/config.json"
 mkdir -p output
 out=output/entry_result.json
 if grep -Eq 'makedirs\\([[:space:]]*a\\.out|join\\([[:space:]]*a\\.out' entry.py; then out=output; fi
-python3 entry.py --model "$weights" --out "$out" {entry_args} | tee verification.log
-grep -Eq 'VERDICT=LOAD-OK' verification.log || python3 -c 'import json; assert json.load(open("output/entry_result.json")).get("loaded") is True'
+set +u
+for init in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/9.1.0/atb/set_env.sh; do
+    if [ -f "$init" ]; then source "$init"; fi
+done
+set -u
+PYTHONPATH="$PWD${{PYTHONPATH:+:$PYTHONPATH}}" python3 -u entry.py --model "$weights" --out "$out" {entry_args} | tee verification.log
+if [ -f output/entry_result.json ]; then
+    python3 -c 'import json; data=json.load(open("output/entry_result.json")); assert data.get("loaded") is True and str(data.get("device", "")).startswith("npu"), data'
+else
+    grep -Eq 'VERDICT=LOAD-OK.*device=npu' verification.log
+fi
 """
         files["reproduce.sh"] = base64.b64encode(script.encode()).decode()
-        return {"files": files, "source": "historical", "subject": subject, "category": metadata.get("category")}
+        return {"files": files, "source": "historical", "subject": subject, "category": metadata.get("category"),
+                **({"image": image[1]} if image else {})}
     return None
 
 

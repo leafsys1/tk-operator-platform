@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from control import reproduction
+from control import environments, reproduction
 
 
 class ContainerShell:
@@ -43,5 +43,32 @@ def test_historical_lookup_uses_manifest_subject(tmp_path):
     package.mkdir()
     (package/"weights_manifest.json").write_text(json.dumps({"model":"owner/old"}))
     (package/"entry.py").write_text("print('example')")
+    saved_image = "sha256:" + "a"*64
+    (package/"run.sh").write_text('IMAGE="${IMAGE:-' + saved_image + '}"\n')
     assert reproduction.historical("owner/new",tmp_path) is None
-    assert "entry.py" in reproduction.historical("owner/old",tmp_path)["files"]
+    recipe = reproduction.historical("owner/old",tmp_path)
+    assert "entry.py" in recipe["files"]
+    assert recipe["image"] == saved_image
+
+
+def test_historical_image_beats_generic_local_image_without_pull():
+    saved_image = "sha256:" + "a"*64
+
+    class Host:
+        node = {"runtime": {}, "accelerator": "ascend"}
+
+        def command(self, argv, timeout):
+            if argv == ["uname", "-m"]:
+                return 0, "aarch64"
+            if argv == ["npu-smi", "info", "-l"]:
+                return 0, "NPU Name: fixture"
+            if argv[:3] == ["docker", "image", "ls"]:
+                return 0, "vllm-ascend:latest"
+            if argv[:3] == ["docker", "image", "inspect"]:
+                assert argv[-1] == saved_image
+                return 0, f"linux arm64 {saved_image}"
+            assert argv[:2] == ["docker", "run"]
+            assert saved_image.removeprefix("sha256:") in argv
+            return 0, ""
+
+    assert environments.resolve(Host(), "model load", "model", {}, preferred_image=saved_image)["image"] == saved_image

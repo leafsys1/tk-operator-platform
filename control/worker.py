@@ -159,7 +159,10 @@ class Job:
             store.atomic_json(OUTPUT / "touched.json", sorted(self.touched))
         try:
             ttl = max(30, self.config["deadline"] - int(time.time()) + 30)
-            info = environments.resolve(remote, self.config["task"], self.config["tool"], self.config.get("image_catalog", {}))
+            recipe = self.config.get("recipe") or {}
+            info = environments.resolve(remote, self.config["task"], self.config["tool"],
+                                        self.config.get("image_catalog", {}),
+                                        preferred_image=recipe.get("image"))
             self.environments[remote.rank] = info
             self.announce(remote, f"环境 {info['architecture']} · {info['accelerator']} · {info['tag']} · {info['image']}")
             subject = self.config.get("subject", "")
@@ -167,7 +170,7 @@ class Job:
                 base = Path(self.config["models_root"])
                 safe_name = subject.replace("/", "__")
                 candidates = [base / subject, base / safe_name]
-                category = (self.config.get("recipe") or {}).get("category") or ""
+                category = recipe.get("category") or ""
                 if re.fullmatch(r"[a-zA-Z0-9_-]+", category):
                     candidates.append(base / category / safe_name)
                 rc, root = remote.command(["realpath", "-e", str(base)], timeout=8)
@@ -243,6 +246,8 @@ class Job:
         recipe = self.config.get("recipe")
         if recipe and (recipe.get("source") == "historical" or recipe.get("environments") == environments_used):
             try:
+                if recipe.get("image") and any(info["image"] != recipe["image"] for info in environments_used):
+                    raise ValueError("目标机缺少旧交付包已验证的镜像")
                 for remote in self.remotes:
                     self.announce(remote, reproduction.replay(remote, recipe, self.config["deadline"], CANCEL))
                 if recipe.get("task", self.config["task"]) == self.config["task"]:

@@ -2,7 +2,7 @@
 import re
 
 
-def resolve(remote, task, tool, catalog):
+def resolve(remote, task, tool, catalog, preferred_image=None):
     def output(argv, timeout=20):
         rc, text = remote.command(argv, timeout=timeout)
         if rc:
@@ -29,10 +29,11 @@ def resolve(remote, task, tool, catalog):
     approved = catalog.get(f"{vendor}/{platform}/{tool}", [])
     if not isinstance(approved, list):
         raise ValueError("镜像目录格式错误")
-    for name in dict.fromkeys([*candidates, *approved]):
+    pinned = [preferred_image] if preferred_image and re.fullmatch(r"sha256:[0-9a-f]{64}", preferred_image) else []
+    for name in dict.fromkeys([*pinned, *candidates, *approved]):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,254}", name):
             continue
-        if name not in candidates:
+        if name not in candidates and name not in pinned:
             # A pull is allowed only from the deployment's explicit digest-pinned catalog.
             if not re.search(r"@sha256:[0-9a-f]{64}$", name):
                 continue
@@ -41,7 +42,9 @@ def resolve(remote, task, tool, catalog):
         rc, data = remote.command(["docker", "image", "inspect", "--format",
                                    "{{.Os}} {{.Architecture}} {{.Id}}", name], timeout=15)
         parts = data.strip().split()
-        if not rc and len(parts) == 3 and parts[:2] == ["linux", platform] and re.fullmatch(r"sha256:[0-9a-f]{64}", parts[2]):
+        if (not rc and len(parts) == 3 and parts[:2] == ["linux", platform]
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", parts[2])
+                and (name not in pinned or name == parts[2])):
             check = "command -v bash >/dev/null && command -v flock >/dev/null"
             if tool == "model":
                 check += " && python3 -c 'import importlib.util; assert importlib.util.find_spec(\"torch\")'"
