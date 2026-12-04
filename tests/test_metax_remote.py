@@ -11,24 +11,29 @@ def test_container_start_uses_full_local_image_id_on_legacy_docker(monkeypatch):
 
     def command(args, timeout):
         calls.append(args)
+        if args[:3] == ["stat", "-c", "%g"]:
+            assert args[3:] == ["/dev/davinci0", "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
+            return 0, "1001\n1001\n1001\n1001\n"
         if args[:2] == ["bash", "-c"]:
             script = args[2]
             if "--pull" in script:
                 return 125, "unknown flag: --pull"
             assert f' "${{mounts[@]}}" {image_id} -c ' in script
             assert "--device /dev/davinci0" in script
+            assert script.count("--group-add 1001") == 1
+            assert "--cap-drop ALL" in script and "--privileged" not in script
             return 0, "fixture-container-id"
         assert args == ["docker", "logs", remote.name]
         return 0, "TK_NPU_LEASE_READY"
 
     monkeypatch.setattr(remote, "command", command)
     remote.prepare(60)
-    assert len(calls) == 2
+    assert len(calls) == 3
 
     node["runtime"]["image"] = "mutable:latest"
     with pytest.raises(RemoteError, match="已校验的本地镜像 ID"):
         remote.prepare(60)
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_metax_exposes_only_selected_pci_nodes(monkeypatch):

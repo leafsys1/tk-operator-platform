@@ -65,6 +65,8 @@ class SSH(paramiko.ServerInterface):
             output = "/dev/davinci0\n/dev/davinci1\n/dev/davinci2\n/dev/davinci3"
         elif command.startswith("sh -c") and "hostname" in command:
             output = f"fixture-{self.port}\n/dev/davinci0\n/dev/davinci1"
+        elif command.startswith("stat -c %g "):
+            output = "\n".join("1001" for _ in command.split()[3:])
         elif command.startswith("bash -c") and "docker run" in command:
             if "--device /dev/davinci0" not in command or "--device /dev/davinci2" in command:
                 channel.send_exit_status(3)

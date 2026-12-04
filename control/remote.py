@@ -175,10 +175,18 @@ class Remote:
             args += self.metax_devices(cards)
         else:
             args += ["--env", f"ASCEND_RT_VISIBLE_DEVICES={number_list}"]
-            for card in cards:
-                args += ["--device", f"/dev/davinci{card}"]
-            for device in ("davinci_manager", "devmm_svm", "hisi_hdc"):
-                args += ["--device", f"/dev/{device}"]
+            devices = [*[f"/dev/davinci{card}" for card in cards],
+                       "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
+            rc, output = self.command(["stat", "-c", "%g", *devices], timeout=8)
+            groups = output.splitlines()
+            if rc or len(groups) != len(devices) or not all(re.fullmatch(r"[0-9]+", gid) for gid in groups):
+                raise RemoteError("无法识别昇腾设备的所属用户组")
+            for device in devices:
+                args += ["--device", device]
+            # Ascend installs these devices as 0660. Keep capabilities dropped
+            # and grant access through the device owner's numeric group.
+            for gid in dict.fromkeys(groups):
+                args += ["--group-add", gid]
         if runtime["source"]:
             args += ["--mount", f"type=bind,src={runtime['source']},dst=/input,readonly"]
         locks = []
@@ -190,7 +198,7 @@ class Remote:
         optional_mounts = "mounts=()"
         if not self.uses_metax:
             optional_mounts += """
-            for p in /usr/local/Ascend/driver /etc/ascend_install.info; do
+            for p in /usr/local/Ascend/driver /etc/ascend_install.info /usr/local/dcmi /usr/local/bin/npu-smi; do
                 if [ -e "$p" ]; then mounts+=(--mount "type=bind,src=$p,dst=$p,readonly"); fi
             done
             """
