@@ -200,3 +200,67 @@ def test_upgrade_initial_admin_password(tmp_path, monkeypatch, uses_initial):
     assert client.get("/api/setup").json() == {"required": False}
     assert client.post("/api/setup", json={"token": current, "password": "another-password"}).status_code == 409
     assert TestClient(app).post("/api/login", json={"name": name, "password": current}).status_code == 401
+
+
+def test_enrolls_single_and_multihop_fingerprints_and_pins_on_edit(environment, monkeypatch):
+    import socket
+    from contextlib import ExitStack
+    from threading import Event, Thread
+
+    import paramiko
+    import fixture_servers as fixture
+
+    admin, _, _ = environment
+    stop = Event()
+
+    def serve(listener):
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            Thread(target=fixture.connection, args=(conn, listener.getsockname()[1]), daemon=True).start()
+
+    with ExitStack() as stack:
+        listeners = [stack.enter_context(socket.create_server(("127.0.0.1", 0))) for _ in range(3)]
+        jump_port, target_port, single_port = [listener.getsockname()[1] for listener in listeners]
+        ports = (jump_port, target_port, single_port)
+        keys = dict(zip(ports, fixture.KEYS.values()))
+        monkeypatch.setattr(fixture, "PORTS", ports)
+        monkeypatch.setattr(fixture, "KEYS", keys)
+        threads = [Thread(target=serve, args=(listener,), daemon=True) for listener in listeners]
+        for listener in listeners:
+            listener.settimeout(.2)
+        for thread in threads:
+            thread.start()
+        try:
+            def hop(port):
+                return {"host": "127.0.0.1", "port": port, "user": "fixture", "password": fixture.PASSWORD}
+
+            multi = {"name": "multi", "cards": "0", "target": hop(target_port), "jumps": [hop(jump_port)]}
+            single = {"name": "single", "cards": "0", "target": hop(single_port)}
+            assert admin.put("/api/hosts", json=[multi, single]).status_code == 200
+            items = {item["name"]: item for item in admin.get("/api/hosts").json()}
+            multi_id = items["multi"]["id"]
+            assert items["multi"]["jumps"][0]["host_key"] == fixture.fingerprint(keys[jump_port])
+            assert items["multi"]["target"]["host_key"] == fixture.fingerprint(keys[target_port])
+            assert items["single"]["target"]["host_key"] == fixture.fingerprint(keys[single_port])
+
+            saved = items["multi"]
+            edit = {**multi, "id": multi_id, "machine_id": saved["machine_id"], "name": "renamed"}
+            for entry in [edit["target"], *edit["jumps"]]:
+                entry.pop("password")
+            assert admin.put("/api/hosts", json=[edit]).status_code == 200
+
+            edit["cards"] = "0,1"
+            pinned = fixture.fingerprint(keys[target_port])
+            keys[target_port] = paramiko.RSAKey.generate(2048)
+            rejected = admin.put("/api/hosts", json=[edit])
+            assert rejected.status_code == 400
+            assert "SSH 主机指纹不匹配" in rejected.json()["detail"]
+            after = next(item for item in admin.get("/api/hosts").json() if item["id"] == multi_id)
+            assert after["target"]["host_key"] == pinned and after["cards"] == [0]
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(timeout=1)

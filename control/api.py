@@ -66,7 +66,7 @@ class Hop(Input):
     host: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
     port: int = Field(default=22, ge=1, le=65535)
     user: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
-    host_key: str = Field(pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
+    host_key: str | None = Field(default=None, pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
     password: SecretStr | None = Field(default=None, max_length=1024)
     private_key: SecretStr | None = Field(default=None, max_length=32768)
 
@@ -379,12 +379,11 @@ def platform_usage(who=Depends(admin)):
     return usage.summarize(rows, store.JOBS, store.STATE / "model-corpus" / "_delivery")
 
 
-def discover_host(host):
+def discover_host(host, chain, credentials):
     from .remote import Remote, RemoteError
-    chain, credentials = zip(*(hop.parts() for hop in [*host.jumps, host.target]))
     remote = Remote({"target": chain[-1], "jumps": chain[:-1], "credentials": credentials}, "probe", 0, 1, "/tmp")
     try:
-        remote.connect()
+        remote.connect(enroll=True)
         rc, identity = remote.command(["cat", "/etc/machine-id"], timeout=10)
         if rc or not re.fullmatch(r"[0-9a-f]{32}", identity.strip()):
             raise ValueError("无法读取目标机标识")
@@ -407,33 +406,51 @@ def discover_host(host):
 def save_hosts(payload: list[HostInput], who=Depends(admin)):
     if not 1 <= len(payload) <= 32:
         raise ValueError("每批须有 1–32 台主机")
-    payload = [discover_host(h) if h.machine_id is None else h for h in payload]
-    result = []
-    with store.db(True) as c:
+    prepared = []
+    with store.db() as c:
         for host in payload:
             current = c.execute("SELECT * FROM hosts WHERE id=?", (host.id,)).fetchone() if host.id else None
             if host.id and not current:
                 raise HTTPException(404, "算力不存在")
-            host_id = host.id or secrets.token_hex(12)
-            if c.execute("SELECT 1 FROM leases WHERE host_id=?", (host_id,)).fetchone():
-                raise store.Conflict("算力在用，暂不能修改")
             old_cfg = json.loads(current["config"]) if current else {}
             old_auth = store.decrypt(c, current["credentials"]) if current else []
-            saved_auth = {store.encode(hop): auth for hop, auth in zip(
-                [*old_cfg.get("jumps", []), old_cfg.get("target")], old_auth
-            )}
+            previous = [*old_cfg["jumps"], old_cfg["target"]] if current else []
             chain, credentials = [], []
-            for hop in [*host.jumps, host.target]:
-                identity = store.encode(hop.model_dump(exclude={"password", "private_key"}))
-                config, secret = hop.parts(saved_auth.get(identity))
+            same_path = bool(current)
+            for i, hop in enumerate([*host.jumps, host.target]):
+                old_hop = previous[i] if same_path and i < len(previous) else None
+                same_path = old_hop is not None and (hop.host, hop.port) == (old_hop["host"], old_hop["port"])
+                if same_path and hop.host_key is None:
+                    hop = hop.model_copy(update={"host_key": old_hop["host_key"]})
+                saved = old_auth[i] if same_path and hop.user == old_hop["user"] and hop.host_key == old_hop["host_key"] else None
+                config, secret = hop.parts(saved)
                 chain.append(config)
                 credentials.append(secret)
+            cards = store.parse_cards(host.cards)
+            probe = (host.machine_id is None or any(not hop["host_key"] for hop in chain)
+                     or (current is not None and (previous != chain or cards != old_cfg["cards"])))
             runtimes = ({k: v.model_dump() for k, v in host.runtimes.items()} if host.runtimes else
                         {tool: old_cfg.get("runtimes", {}).get(tool, {"image": "", "source": "", "network": "bridge"})
                          for tool in host.tools})
-            config = {"cards": store.parse_cards(host.cards), "target": chain[-1], "jumps": chain[:-1],
-                      "runtimes": runtimes,
-                      "accelerator": host.accelerator}
+            prepared.append((host, current, chain, credentials, cards, probe, runtimes))
+
+    result = []
+    updates = []
+    for host, current, chain, credentials, cards, probe, runtimes in prepared:
+        if probe:
+            host = discover_host(host, chain, credentials)
+        config = {"cards": cards, "target": chain[-1], "jumps": chain[:-1],
+                  "runtimes": runtimes, "accelerator": host.accelerator}
+        updates.append((host, current, config, credentials))
+    with store.db(True) as c:
+        for host, current, config, credentials in updates:
+            host_id = host.id or secrets.token_hex(12)
+            if current is not None:
+                latest = c.execute("SELECT * FROM hosts WHERE id=?", (host_id,)).fetchone()
+                if latest != current:
+                    raise store.Conflict("算力已被修改，请刷新后重试")
+            if c.execute("SELECT 1 FROM leases WHERE host_id=?", (host_id,)).fetchone():
+                raise store.Conflict("算力在用，暂不能修改")
             targets = (json.loads(r[0])["target"] for r in c.execute("SELECT config FROM hosts WHERE id<>?", (host_id,)))
             if any(old["host_key"] == config["target"]["host_key"] for old in targets):
                 raise store.Conflict("SSH 主机指纹已登记，请合并同一机器的卡")

@@ -635,14 +635,19 @@ function hopEditor(initial = {}, title = "目标机") {
     field("主机地址", "hop-host", {value: initial.host, required: true}),
     field("SSH 端口", "hop-port", {value: initial.port || 22, type: "number", required: true}),
     field("SSH 用户", "hop-user", {value: initial.user, required: true}),
-    field("SSH 主机指纹", "hop-fp", {value: initial.host_key, placeholder: "SHA256:…", required: true}),
     field("SSH 密码", "hop-password", {type: "password", placeholder: initial.host ? "留空保留原凭据" : ""}),
     keyFields,
   ));
+  const advanced = node("details");
+  advanced.append(node("summary", "SSH 主机指纹（可选）"),
+    field("指定 SHA256 指纹", "hop-fp", {placeholder: initial.host_key || "首次连接时自动记录"}));
+  section.append(advanced);
   async function values() {
     const value = name => section.querySelector("[name=hop-" + name + "]").value.trim();
     const host = value("host");
-    const address = {host, port: Number(value("port")), user: value("user"), host_key: value("fp")};
+    const fingerprint = value("fp");
+    const address = {host, port: Number(value("port")), user: value("user"),
+      ...(fingerprint && {host_key: fingerprint})};
     const password = section.querySelector("[name=hop-password]").value;
     const file = fileInput.files[0];
     let key = pastedKey.value.trim();

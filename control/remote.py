@@ -15,12 +15,16 @@ class RemoteError(RuntimeError):
 
 
 class Fingerprint(paramiko.MissingHostKeyPolicy):
-    def __init__(self, expected):
+    def __init__(self, expected, *, enroll=False):
         self.expected = expected
+        self.enroll = enroll
 
     def missing_host_key(self, client, hostname, key):
         digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
-        if self.expected != f"SHA256:{digest}":
+        received = f"SHA256:{digest}"
+        if self.expected is None and self.enroll:
+            self.expected = received
+        elif self.expected != received:
             raise RemoteError(f"{hostname} SSH 主机指纹不匹配")
 
 
@@ -36,14 +40,15 @@ class Remote:
         self.client = None
         self.exec_slot = threading.Semaphore(2)
 
-    def connect(self):
+    def connect(self, *, enroll=False):
         self.stack.close()
         sock = None
         chain = [*self.node["jumps"], self.node["target"]]
         try:
             for index, (hop, auth) in enumerate(zip(chain, self.node["credentials"], strict=True)):
                 ssh = self.stack.enter_context(paramiko.SSHClient())
-                ssh.set_missing_host_key_policy(Fingerprint(hop["host_key"]))
+                fingerprint = Fingerprint(hop.get("host_key"), enroll=enroll)
+                ssh.set_missing_host_key_policy(fingerprint)
                 key = None
                 if auth.get("private_key"):
                     for key_type in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey):
@@ -58,6 +63,8 @@ class Remote:
                             password=auth.get("password") or None, pkey=key,
                             timeout=8, banner_timeout=8, auth_timeout=8, channel_timeout=8,
                             look_for_keys=False, allow_agent=False)
+                if enroll:
+                    hop["host_key"] = fingerprint.expected
                 transport = ssh.get_transport()
                 transport.set_keepalive(15)
                 self.client = ssh
