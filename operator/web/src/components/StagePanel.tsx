@@ -32,10 +32,12 @@ function GateDots({ view }: { view: StageTaskView }) {
 export default function StagePanel({
   onOpenTask,
   onOpenDraft,
+  readOnly = false,
 }: {
   onOpenTask: (id: number) => void;
   /** 草稿卡片走「任务开始」继续编辑/定版（任务详情作业台没有该入口）。 */
   onOpenDraft?: (id: number) => void;
+  readOnly?: boolean;
 }) {
   const [board, setBoard] = useState<StageBoard | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -139,9 +141,9 @@ export default function StagePanel({
                       <span className="chip" style={{ color: "var(--fg-mute)" }} title="手填的 stage 字段">
                         存：{v.stored_stage}
                       </span>
-                      <button className="btn btn-sm ml-auto" onClick={() => void sync(v.task_id)} disabled={busy}>
+                      {!readOnly && <button className="btn btn-sm ml-auto" onClick={() => void sync(v.task_id)} disabled={busy}>
                         按证据同步
-                      </button>
+                      </button>}
                     </div>
                   )}
                   {v.last_event && (

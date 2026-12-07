@@ -264,3 +264,30 @@ def test_enrolls_single_and_multihop_fingerprints_and_pins_on_edit(environment, 
             stop.set()
             for thread in threads:
                 thread.join(timeout=1)
+
+
+def test_workbench_counts_and_downloads_are_account_scoped(environment):
+    admin, engineer, second = environment
+    with store.db(True) as db:
+        for n, user, tool, kind, status in [
+            (1, "engineer", "model", "run", "succeeded"),
+            (2, "engineer", "model", "probe", "succeeded"),
+            (3, "second", "model", "run", "queued"),
+            (4, "engineer", "operator", "run", "succeeded"),
+        ]:
+            job_id = f"{n:032x}"
+            db.execute("""INSERT INTO jobs(id,username,tool,kind,task,allocation,status,created,deadline,subject)
+                          VALUES(?,?,?,?,?,'[]',?,?,?,?)""",
+                       (job_id,user,tool,kind,"private task",status,n,120,"fixture"))
+            if n in (1,4):
+                db.execute("INSERT INTO packages VALUES (?, 'fixture', 3)",(job_id,))
+    output = store.JOBS / f"{1:032x}" / "output"
+    output.mkdir(parents=True)
+    (output / "reproduction.zip").write_bytes(b"PK")
+    view = engineer.get("/api/workbench?tool=model").json()
+    assert view["counts"] == {"succeeded":1}
+    assert len(view["packages"]) == len(view["recent"]) == 1
+    assert "private task" not in str(view)
+    assert second.get("/api/workbench?tool=operator").json() == {"counts":{},"recent":[],"packages":[]}
+    assert engineer.get("/api/workbench?tool=operator").json()["packages"] == []
+    assert admin.get("/api/workbench?tool=model").json()["counts"] == {"queued":1,"succeeded":1}

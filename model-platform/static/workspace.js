@@ -792,12 +792,11 @@ export function mountModel(root, actions) {
 
   /* ========== 语料库 ========== */
   function renderTaxonomy() {
-    // 只统计成功迁移的样本：分子分母都是已迁移数，不把失败样本算进来
-    const items = ((CORPUS && CORPUS.items) || []).filter(x => x.status === 'migrated');
+    const items = (CORPUS && CORPUS.items) || [];
     const agg = {};
     items.forEach(x => {
       const a = agg[x.category] || (agg[x.category] = { ok: 0, n: 0 });
-      a.ok++;
+      if (x.status === 'migrated') a.ok++;
       a.n++;
     });
     const order = CAT_ORDER.filter(k => agg[k]);
@@ -813,7 +812,7 @@ export function mountModel(root, actions) {
         <div class="taxonomy-note">${a.ok} / ${a.n} 个适配样本</div>
         <div class="bar"><span style="width:${rate}%"></span></div>
       </button>`;
-    }).join('') || '<div class="empty" style="grid-column:1/-1">暂无分类数据</div>';
+    }).join('') || '<div class="empty" style="grid-column:1/-1">尚未导入历史模型语料</div>';
 
     const catLabel = $('model-category-count');
     if (catLabel) catLabel.textContent = `模型类别：${order.length}`;
@@ -841,7 +840,7 @@ export function mountModel(root, actions) {
   }
 
   function renderCatalog() {
-    const all = ((CORPUS && CORPUS.items) || []).filter(x => x.status === 'migrated');
+    const all = (CORPUS && CORPUS.items) || [];
     let list = all.slice();
     if (covCat !== 'all') list = list.filter(x => x.category === covCat);
     const q = (covQ || '').trim().toLowerCase();
@@ -870,16 +869,16 @@ export function mountModel(root, actions) {
         <td><span class="category-badge">${esc(CAT_CN[x.category] || x.category || '—')}</span></td>
         <td><span class="split-badge">${esc(x.split || '—')}</span></td>
         <td class="mono">${x.gb != null ? x.gb.toFixed(3) + 'G' : '—'}</td>
-        <td><span class="status-pill success"><span class="bullet"></span>已迁移</span></td>
-        <td class="mono">${esc(x.route || '已验证')}</td>
+        <td><span class="status-pill ${x.status === 'migrated' ? 'success' : 'pending'}"><span class="bullet"></span>${x.status === 'migrated' ? '已迁移' : x.status === 'failed' ? '未通过' : '未验证'}</span></td>
+        <td class="mono">${esc(x.route || '—')}</td>
       </tr>`).join('')
       : '<tr><td colspan="6"><div class="empty">没有匹配的模型，请尝试其他关键词或分类。</div></td></tr>';
 
     const from = list.length ? (covPage - 1) * COV_PAGE + 1 : 0;
     const to = Math.min(covPage * COV_PAGE, list.length);
     const filtered = covCat !== 'all' || !!q;
-    $('catalog-summary').textContent = `显示 ${from}–${to} / ${list.length} 个已迁移模型`
-      + (filtered ? `（全库 ${all.length} 个已迁移样本）` : '');
+    $('catalog-summary').textContent = `显示 ${from}–${to} / ${list.length} 个模型`
+      + (filtered ? `（全库 ${all.length} 个模型样本）` : '');
     $('catalog-pager').innerHTML = pagerHTML(covPage, pages);
     bindPager($('catalog-pager'), p => { covPage = p; renderCatalog(); });
   }
@@ -937,7 +936,7 @@ export function mountModel(root, actions) {
       </tr>`;
     }).join('') : '<tr><td colspan="5"><div class="empty">没有匹配的交付包</div></td></tr>';
 
-    $('deliv-count').textContent = DELIV.length || '—';
+    $('deliv-count').textContent = DELIV.length;
     $('deliv-summary').textContent = `${list.length} / ${DELIV.length} 个交付包`;
     $('deliv-foot').textContent = `显示 ${DELIV.length ? (delivPage - 1) * DELIV_PAGE + 1 : 0}–`
       + `${Math.min(delivPage * DELIV_PAGE, list.length)} / ${list.length} 个交付包`;
@@ -946,21 +945,21 @@ export function mountModel(root, actions) {
   }
 
   async function loadDeliverables() {
-    try {
-      const d = await getJSON('/api/deliveries');
-      DELIV = Array.isArray(d.items) ? d.items : [];
-      if (managed) {
-        const packages = await getJSON('/control/api/packages?tool=model');
-        DELIV.push(...packages.map(p => ({package: p.subject, size: p.size, verdict: 'PASS',
-          job: p.job_id, arch: '已验证复现包'})));
-      }
-      DELIV.sort((a, b) => a.package.localeCompare(b.package));
-      renderDeliverables();
-      renderStats();
-    } catch (e) {
-      $('deliv-rows').innerHTML =
-        `<tr><td colspan="5"><div class="empty">交付清单加载失败：${esc(e.message)}</div></td></tr>`;
+    const [archived, current] = await Promise.allSettled([
+      getJSON('/api/deliveries'),
+      managed ? getJSON('/control/api/packages?tool=model') : [],
+    ]);
+    DELIV = archived.status === 'fulfilled' && Array.isArray(archived.value.items) ? [...archived.value.items] : [];
+    if (current.status === 'fulfilled') {
+      DELIV.push(...current.value.map(p => ({package: p.subject, size: p.size, verdict: 'PASS',
+        job: p.job_id, arch: '已验证复现包'})));
     }
+    DELIV.sort((a, b) => a.package.localeCompare(b.package));
+    renderDeliverables();
+    const unavailable = [archived.status === 'rejected' && '历史交付', current.status === 'rejected' && 'dsh 交付']
+      .filter(Boolean);
+    if (unavailable.length) $('deliv-foot').textContent += ' · ' + unavailable.join('、') + '暂不可读';
+    renderStats();
   }
 
   /* ========== 算力容量 ========== */

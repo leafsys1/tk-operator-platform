@@ -255,6 +255,9 @@ class Handler(BaseHTTPRequestHandler):
             "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
             "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
             "/task-composer.js": ("task-composer.js", "text/javascript; charset=utf-8"),
+            "/workbench-summary.js": ("workbench-summary.js", "text/javascript; charset=utf-8"),
+            "/migration-board.js": ("migration-board.js", "text/javascript; charset=utf-8"),
+            "/execution-log.js": ("execution-log.js", "text/javascript; charset=utf-8"),
             "/workspace-ui.js": ("workspace-ui.js", "text/javascript; charset=utf-8"),
         }
         if path in static and self.command in ("GET", "HEAD"):

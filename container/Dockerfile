@@ -25,6 +25,7 @@ RUN ln -s /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js /usr/local/bin/dsh &
 COPY --chmod=0644 operator/scripts/cannbot_dsh_launcher.py /opt/toolchain/cannbot_launcher.py
 COPY --chmod=0755 container/cannbot /usr/local/bin/cannbot
 COPY control/ control/
+COPY --chmod=0555 container/model-skills/ model-skills/
 COPY site/ site/
 COPY shell/tanku-logo.png site/tanku-logo.png
 COPY model-platform/app.py model-platform/agent_bridge.py legacy/model/
@@ -37,7 +38,7 @@ COPY --chmod=0755 container/compute /usr/local/bin/compute
 RUN chmod -R a+rX /opt/toolchain/control
 ARG TOOLCHAIN_REVISION
 LABEL org.opencontainers.image.source="https://github.com/leafsys1/tk-operator-platform" \
-      org.opencontainers.image.version="1.1.16" \
+      org.opencontainers.image.version="1.1.20" \
       org.opencontainers.image.revision="${TOOLCHAIN_REVISION}"
 EXPOSE 18080
 CMD ["python", "-m", "control.web"]

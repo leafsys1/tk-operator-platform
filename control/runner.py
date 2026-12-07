@@ -7,7 +7,7 @@ from pathlib import Path
 import docker
 from docker.errors import APIError, NotFound
 
-from . import reproduction, store
+from . import job_failure, reproduction, store
 
 HOST_STATE = Path(os.environ["TOOLCHAIN_HOST_STATE"])
 IMAGE = os.environ["TOOLCHAIN_IMAGE"]
@@ -39,8 +39,21 @@ def claim(c, row):
     root.mkdir(mode=0o700, exist_ok=True)
     output = root / "output"
     output.mkdir(mode=0o700, exist_ok=True)
-    if row["kind"] == "cleanup" and (output / "result.json").exists():
-        (output / "result.json").unlink()
+    if row["kind"] == "cleanup":
+        current = output / "result.json"
+        original = output / "original-result.json"
+        if not original.exists():
+            prior = json.loads(current.read_text()) if current.is_file() else {
+                "status": "cleanup-required", "message": row["message"] or "旧任务未保存原始失败原因"
+            }
+            log = output / "log"
+            if not prior.get("failure") and log.is_file():
+                with log.open("rb") as file:
+                    reason = job_failure.legacy_reason(file.read(2*1024*1024).decode(errors="replace"), prior["message"])
+                if reason:
+                    prior["failure"] = reason
+            store.atomic_json(original, prior)
+        current.unlink(missing_ok=True)
     data = store.decrypt(c, row["secret"])
     if data.get("subject") and row["kind"] == "run":
         recipe_key = reproduction.key(row["username"], data, row["tool"], row["task"])
@@ -78,8 +91,8 @@ def create(docker_client, job_id):
         IMAGE, command=["python", "-m", "control.worker"], name=name(job_id), init=True,
         labels={"io.tiankuan.toolchain.worker": "1"},
         read_only=True, security_opt=["no-new-privileges:true"], cap_drop=["ALL"],
-        cap_add=["CHOWN", "KILL", "SETUID", "SETGID"], pids_limit=256, mem_limit="1536m", nano_cpus=2_000_000_000,
-        tmpfs={"/work": "rw,exec,nosuid,nodev,mode=0755,size=256m", "/tmp": "rw,nosuid,nodev,size=64m"},
+        cap_add=["CHOWN", "KILL", "SETUID", "SETGID"], pids_limit=256, mem_limit="2304m", nano_cpus=2_000_000_000,
+        tmpfs={"/work": "rw,exec,nosuid,nodev,mode=0755,size=768m", "/tmp": "rw,nosuid,nodev,size=128m"},
         volumes=bindings,
         log_config=docker.types.LogConfig(type="local", config={"max-size": "1m", "max-file": "2"}),
     )
@@ -98,6 +111,27 @@ def settle(row, container):
     else:
         result = {"status": "cancelled" if row["status"] == "cancelling" else "failed",
                   "message": "任务进程结束且未记录远端容器"}
+    if not result_path.is_file():
+        if container:
+            state = container.attrs.get("State", {})
+            if state.get("OOMKilled"):
+                result["message"] = "任务容器触发内存上限（OOMKilled）"
+            elif state.get("Error"):
+                result["message"] = "任务容器异常 · " + job_failure.diagnostic(state["Error"])
+            elif state.get("ExitCode"):
+                result["message"] = "任务容器异常退出 · 退出码 " + str(state["ExitCode"])
+        if row["status"] != "cancelling":
+            result["failure"] = result["message"]
+        store.atomic_json(result_path, result)
+        if result.get("failure"):
+            with (result_path.parent / "log").open("a", encoding="utf-8") as log:
+                event = store.encode({"type":"toolchain_failure","message":result["failure"]})
+                log.write(f"@{time.time_ns() // 1_000_000} {event}\n")
+    if row["kind"] == "cleanup":
+        original = result_path.with_name("original-result.json")
+        result = job_failure.after_cleanup(json.loads(original.read_text()) if original.is_file() else None, result)
+        # Keep the original worker outcome for subsequent cleanup attempts.
+        store.atomic_json(result_path, result)
     recipe = None
     recipe_file = root / "output" / "recipe.json"
     if result["status"] == "succeeded" and recipe_file.is_file():

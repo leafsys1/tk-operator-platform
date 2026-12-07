@@ -84,7 +84,7 @@ def historical_steps(path):
                 if b'"step_end"' not in line:
                     continue
                 try:
-                    event = json.loads(line)
+                    event = json.loads(line[15:] if line.startswith(b"@") else line)
                 except (ValueError, UnicodeError):
                     continue
                 if not isinstance(event, dict) or event.get("type") != "status" or event.get("phase") != "step_end":

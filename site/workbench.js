@@ -1,3 +1,6 @@
+import {workbenchSummary} from "./workbench-summary.js";
+import {migrationBoard} from "./migration-board.js";
+import {executionLog, executionTiming} from "./execution-log.js";
 import {taskComposer} from "./task-composer.js";
 import {badge, button, collection, dateText, drawer, node, panel, statusLabel, table} from "./workspace-ui.js";
 
@@ -133,7 +136,11 @@ function requestedRoute() {
   const [name, tab = "overview"] = location.hash.slice(1).split("/");
   if (name === "operator" && tab === "usage") return account.role === "admin" ? ["usage","overview"] : ["operator","overview"];
   if (name === "model" && tab === "migrate") return ["model","create"];
-  if (Object.hasOwn(tools, name)) return [name, Object.hasOwn(destinations[name], tab) ? tab : "overview"];
+  if (Object.hasOwn(tools, name)) {
+    const allowed = account.role === "admin" || ["overview","create","records"].includes(tab) ||
+      (name === "model" && tab === "tasks");
+    return [name, allowed && Object.hasOwn(destinations[name], tab) ? tab : "overview"];
+  }
   if (account.role === "admin" && management.has(name)) return [name, "overview"];
   return ["model", "overview"];
 }
@@ -214,7 +221,7 @@ function workspaceDialog(title) {
 }
 
 const sections = {
-  model: {overview:"任务总览", create:"新建任务", records:"执行记录", tasks:"迁移看板", corpus:"模型语料库", deliveries:"交付产物"},
+  model: {overview:"任务总览", create:"新建任务", records:"执行记录", tasks:"进度看板", corpus:"模型语料库", deliveries:"交付产物"},
   operator: {overview:"任务总览", create:"新建任务", records:"执行记录", stages:"阶段看板", tests:"测试管理", cases:"案例库"},
   management: {hosts:"算力资源池", providers:"模型供应商", usage:"调用消耗", users:"账号管理", license:"License 授权"},
 };
@@ -243,7 +250,7 @@ function buildNavigation() {
   for (const group of groups) {
     if (group === "management") nav.append(node("div", "平台管理", "nav-group"));
     for (const [key, label] of Object.entries(sections[group])) {
-      if (group !== "management" && account.role !== "admin" && !["overview","create","records"].includes(key)) continue;
+      if (group !== "management" && account.role !== "admin" && !["overview","create","records"].includes(key) && !(group === "model" && key === "tasks")) continue;
       const item = node("button");
       const icons = {
         overview: group === "model" ? "grid" : "code", create:"plus", records:"activity", tasks:"activity", corpus:"layers",
@@ -403,7 +410,10 @@ async function openView(next, tab = "overview", job = null, draft = {}) {
   modules.get("model")?.controller?.leave();
   const version = ++cycle;
   const product = Object.hasOwn(tools, next);
-  const embedded = product && account.role === "admin" && !["create","records"].includes(tab);
+  const progress = next === "model" && tab === "tasks";
+  const summary = product && tab === "overview";
+  const operatorEvidence = next === "operator" && ["stages","tests"].includes(tab);
+  const embedded = !progress && !summary && product && account.role === "admin" && !["create","records"].includes(tab);
   const hash = "#" + next + (product ? "/" + tab : "");
   const sameRoute = location.hash === hash;
   const savedTool = sameRoute && history.state?.workspaceTool;
@@ -424,10 +434,10 @@ async function openView(next, tab = "overview", job = null, draft = {}) {
   byId("workspace").dataset.mode = "unified";
   byId("page-context").hidden = false;
   byId("path-group").textContent = product ? tools[next] : "平台管理";
-  byId("path-page").textContent = product ? sections[next][tab] || "任务" : sections.management[next];
+  byId("path-page").textContent = product ? sections[next][tab] || "历史算子任务" : sections.management[next];
   const actions = byId("page-actions");
   actions.replaceChildren();
-  if (embedded && (next === "model" && tab === "tasks" || next === "operator" && ["overview","tasks"].includes(tab))) {
+  if (progress || operatorEvidence || (embedded && next === "operator" && tab === "tasks")) {
     actions.append(button("执行记录", () => openView(next, "records")));
   } else if (product && ["overview","records","tasks"].includes(tab)) {
     actions.append(button("新建任务", () => openView(next, "create"), "primary"));
@@ -436,6 +446,10 @@ async function openView(next, tab = "overview", job = null, draft = {}) {
   view.hidden = embedded;
   if (embedded) {
     view.replaceChildren();
+    if (operatorEvidence) {
+      view.hidden = false;
+      view.replaceChildren(showSummary(next,tab,version));
+    }
     try { await showProduct(next, tab, version); }
     catch (error) {
       if (version === cycle) { view.hidden = false; view.replaceChildren(node("p", error.message, "status error")); }
@@ -446,9 +460,26 @@ async function openView(next, tab = "overview", job = null, draft = {}) {
   try {
     const adminActions = document.createDocumentFragment();
     let page;
-    if (product && tab === "create") {
+    if (summary) {
+      page = showSummary(next,tab,version);
+    } else if (product && tab === "create") {
       page = node("div");
       page.append(createForm(next, draft));
+    } else if (progress) {
+      const board = migrationBoard({openJob: id => openView("model", "records", id)});
+      page = board.section;
+      let pending = false;
+      async function updateBoard() {
+        if (pending) return;
+        pending = true;
+        try { board.update(await api("model-progress")); }
+        catch (error) { board.error(error.message); }
+        finally { pending = false; }
+      }
+      await updateBoard();
+      if (version === cycle) {
+        monitor = setInterval(() => { if (!document.hidden) void updateBoard(); }, 4000);
+      }
     } else {
       page = product ? await toolPage(next, version, job) : await adminPages[next](adminActions);
     }
@@ -459,6 +490,24 @@ async function openView(next, tab = "overview", job = null, draft = {}) {
   } catch (error) {
     if (version === cycle) view.replaceChildren(node("p", error.message, "status error"));
   }
+}
+
+function showSummary(tool, mode, version) {
+  const widget = workbenchSummary({mode,
+    navigate: tab => openView(tool,tab),
+    openJob: id => openView(tool,"records",id),
+    archive: tool === "operator" && account.role === "admin" ? () => openView(tool,"tasks") : null});
+  let pending = false;
+  async function refresh() {
+    if (pending || version !== cycle) return;
+    pending = true;
+    try { widget.update(await api("workbench?tool=" + tool)); }
+    catch (error) { widget.error(error); }
+    finally { pending = false; }
+  }
+  void refresh();
+  monitor = setInterval(() => { if (!document.hidden) void refresh(); }, 4500);
+  return widget.section;
 }
 
 function createForm(tool, draft = {}) {
@@ -509,31 +558,58 @@ async function toolPage(tool, version, initialJob) {
   const details = drawer(page, "任务详情");
   let selectedJob = null;
   let detailSeq = 0;
+  let detailView;
   let refresh = async () => {};
   details.dialog.addEventListener("close", () => { selectedJob = null; detailSeq++; });
 
   function showDetail(title) {
     details.title(title);
-    details.body.replaceChildren(node("p", "加载中…", "muted"));
+    const overview = panel("执行概况");
+    const timing = node("p", "", "timing");
+    const incident = node("div", undefined, "job-incident");
+    incident.hidden = true;
+    const meta = node("div", undefined, "job-detail-meta");
+    const request = node("details", undefined, "job-request");
+    request.append(node("summary", "任务要求"), node("p", undefined, "event-text"));
+    overview.append(meta, timing, incident, request);
+    const logs = executionLog();
+    const actions = node("div", undefined, "actions");
+    const notice = node("p", "正在读取执行记录…", "status");
+    detailView = {timing, meta, incident, request, logs, actions, notice, statusKey:null};
+    details.body.replaceChildren(overview, logs.card, actions, notice);
     if (!details.dialog.open) details.dialog.showModal();
     return details.body;
   }
 
   async function renderJob(id, title, initial = false) {
     const seq = ++detailSeq;
-    const output = initial ? showDetail(title || "任务详情") : details.body;
+    if (initial) showDetail(title || "任务详情");
+    const parts = detailView;
     try {
       const job = await api("jobs/" + encodeURIComponent(id));
       if (seq !== detailSeq || selectedJob !== id || !details.dialog.open) return;
-      if (!initial && output.dataset.state === job.status + job.log + job.message) return;
-      output.dataset.state = job.status + job.log + job.message;
-      const overview = panel("执行概况");
-      overview.append(badge(job.status), node("p", dateText(job.created) + " · " + job.id, "muted"),
-        node("p", job.task, "event-text"));
-      if (job.message) overview.append(node("p", job.message, "muted"));
-      const logs = panel("执行日志");
-      logs.append(node("pre", job.log || "等待执行输出"));
-      const actions = node("div", undefined, "actions");
+      status(parts.notice, "");
+      const entries = [...job.timeline.entries];
+      if (!["queued","running","cancelling"].includes(job.status)) {
+        entries.push({id:"finish", time:job.finished_at, label:"任务结束", text:job.message || statusLabel(job.status)});
+      }
+      parts.logs.update(entries, job.timeline.older_omitted);
+      parts.timing.textContent = executionTiming(job);
+      const key = JSON.stringify([job.status, job.message, job.has_package, job.failure, job.agent_report, job.cleanup]);
+      if (parts.statusKey === key) return;
+      parts.statusKey = key;
+      parts.meta.replaceChildren(badge(job.status), node("span", dateText(job.created) + " · " + job.id, "muted"));
+      parts.incident.replaceChildren();
+      parts.incident.hidden = !(job.failure || job.cleanup);
+      if (job.failure) {
+        parts.incident.append(node("strong", job.failure_phase ? "失败阶段 · " + job.failure_phase : "失败原因"),
+          node("p", job.failure));
+        if (job.agent_report) parts.incident.append(node("p", "Agent 回报 · " + job.agent_report));
+      }
+      if (job.cleanup) parts.incident.append(node("p", "清理结果 · " + job.cleanup));
+      parts.request.querySelector("p").textContent = job.task;
+      const actions = parts.actions;
+      actions.replaceChildren();
       for (const [eligible, text, verb] of [
         [["queued", "running"].includes(job.status), "取消任务", "cancel"],
         [job.status === "cleanup-required" && account.role === "admin", "重试远程清理", "cleanup"],
@@ -549,9 +625,8 @@ async function toolPage(tool, version, initialJob) {
         link.download = "";
         actions.append(link);
       }
-      output.replaceChildren(overview, logs, actions);
     } catch (error) {
-      if (seq === detailSeq) output.replaceChildren(node("p", error.message, "status error"));
+      if (seq === detailSeq && details.dialog.open) status(parts.notice, error.message, true);
     }
   }
 
@@ -569,6 +644,11 @@ async function toolPage(tool, version, initialJob) {
       const title = node("strong", item.title);
       title.title = item.title;
       task.append(title, node("small", item.context || String(item.id), "muted"));
+      if (item.message && ["failed","incomplete","cleanup-required"].includes(item.status)) {
+        const reason = node("small", item.message, "task-failure");
+        reason.title = item.message;
+        task.append(reason);
+      }
       return [task, badge(item.status), dateText(item.created), button("查看", () => showJob(item))];
     },
   });

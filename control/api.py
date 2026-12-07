@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from . import store, usage
+from . import job_events, job_failure, migration_progress, store, usage
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 COOKIE = "tk_session"
@@ -550,13 +550,46 @@ def jobs(tool: Tool | None = None, who=Depends(client)):
         return visible_jobs(c, who, tool=tool)
 
 
+@app.get("/api/model-progress")
+def model_progress(who=Depends(client)):
+    with store.db() as c:
+        rows = visible_jobs(c, who, tool="model")
+    jobs = [(j, migration_progress.snapshot(store.JOBS / j["id"] / "output"))
+            for j in rows if j["kind"] == "run"]
+    peers = [data for j, data in jobs if j["status"] == "succeeded" and data]
+    now = time.time()
+    return [migration_progress.project(j, data, peers, now) for j, data in jobs]
+
+
+def available_packages(c, who, tool):
+    rows = c.execute("""SELECT p.job_id,p.subject,p.size,j.created FROM packages p
+        JOIN jobs j ON p.job_id=j.id WHERE j.status='succeeded' AND j.tool=?
+        AND (?='admin' OR j.username=?) ORDER BY j.created DESC""", (tool, who["role"], who["name"]))
+    return [dict(row) for row in rows
+            if (store.JOBS / row["job_id"] / "output/reproduction.zip").is_file()]
+
+
 @app.get("/api/packages")
 def packages(tool: Tool, who=Depends(client)):
     with store.db() as c:
-        rows = c.execute("""SELECT p.job_id,p.subject,p.size,j.created FROM packages p
-            JOIN jobs j ON p.job_id=j.id WHERE j.status='succeeded' AND j.tool=?
-            AND (?='admin' OR j.username=?) ORDER BY j.created DESC""", (tool, who["role"], who["name"]))
-        return [dict(row) for row in rows]
+        return available_packages(c, who, tool)
+
+
+@app.get("/api/workbench")
+def workbench(tool: Tool, who=Depends(client)):
+    with store.db() as c:
+        params = (tool, who["role"], who["name"])
+        scope = "tool=? AND kind IN ('run','cleanup') AND (?='admin' OR username=?)"
+        counts = dict(c.execute(f"SELECT status,count(*) FROM jobs WHERE {scope} GROUP BY status", params))
+        recent = [dict(row) for row in c.execute(f"""SELECT id,subject,status,created,message FROM jobs WHERE {scope}
+            ORDER BY (status IN ('queued','running','cancelling','cleanup-required')) DESC, created DESC, id DESC LIMIT 10""", params)]
+        artifacts = available_packages(c, who, tool)
+    for row in recent:
+        folder = store.JOBS / row["id"] / "output"
+        progress = migration_progress.snapshot(folder)
+        row["phase"] = (job_events.PHASES.get(progress["events"][-1][0]) if progress and progress["events"]
+                        else job_events.format_log(folder / "log")["stage"] if row["status"] in ("running", "cancelling") else None)
+    return {"counts":counts, "recent":recent, "packages":artifacts}
 
 
 @app.get("/api/jobs/{job_id}/package")
@@ -586,7 +619,27 @@ def job(job_id: str, who=Depends(client)):
             log = file.read(96 * 1024).decode("utf-8", errors="replace")
     except FileNotFoundError:
         log = ""
-    return rows[0] | {"log": log, "has_package": rows[0]["status"] == "succeeded" and (output.parent / "reproduction.zip").is_file()}
+    timeline = job_events.format_log(output)
+    result = output.with_name("result.json")
+    try:
+        diagnostic = json.loads(result.read_text())
+        finished = diagnostic.get("finished_at") or result.stat().st_mtime_ns // 1_000_000
+    except (FileNotFoundError, ValueError):
+        diagnostic, finished = {}, None
+    failure = diagnostic.get("failure")
+    if not failure and rows[0]["status"] in ("failed","cleanup-required","incomplete"):
+        failure = job_failure.legacy_reason(log, rows[0]["message"])
+        if not failure and rows[0]["message"] in ("已补做远端清理", "远端清理未确认，卡保持预留"):
+            try:
+                with output.open("rb") as file:
+                    failure = job_failure.legacy_reason(file.read(2*1024*1024).decode(errors="replace"), rows[0]["message"])
+            except FileNotFoundError:
+                pass
+        failure = failure or rows[0]["message"]
+    return rows[0] | {"log": log, "timeline": timeline, "finished_at": finished,
+                      "failure": failure, "failure_phase": job_events.PHASES.get(diagnostic.get("failure_phase")),
+                      "cleanup": diagnostic.get("cleanup"), "agent_report": diagnostic.get("agent_report"),
+                      "has_package": rows[0]["status"] == "succeeded" and (output.parent / "reproduction.zip").is_file()}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -610,7 +663,7 @@ def cancel(job_id: str, who=Depends(client)):
 @app.post("/api/jobs/{job_id}/cleanup", status_code=202)
 def retry_cleanup(job_id: str, who=Depends(admin)):
     with store.db(True) as c:
-        cursor = c.execute("""UPDATE jobs SET status='queued', kind='cleanup', deadline=?, message=''
+        cursor = c.execute("""UPDATE jobs SET status='queued', kind='cleanup', deadline=?
                               WHERE id=? AND status='cleanup-required'""",
                            (int(time.time()) + store.JOB_TTL, job_id))
         if cursor.rowcount != 1:

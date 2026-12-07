@@ -119,57 +119,33 @@ try {
           document.querySelector('.workspace-content').scrollTop === 0;
       })()`));
     }
-    await modelPage("overview","overview");
+    async function overview(tool) {
+      await until(() => evalJS("!!document.querySelector('.workbench-counters')"));
+      const correct = await evalJS(`(async () => {
+        const result = await (await fetch('/control/api/workbench?tool=${tool}')).json();
+        const expected = [Object.values(result.counts).reduce((a,b)=>a+b,0), result.counts.queued || 0,
+          (result.counts.running||0)+(result.counts.cancelling||0),result.counts.succeeded||0];
+        const values = [...document.querySelectorAll('.workbench-counters strong')].map(n=>Number(n.textContent));
+        return JSON.stringify(values)===JSON.stringify(expected) &&
+          (!result.recent.length || !!document.querySelector('.workbench-summary table tbody button')) &&
+          !document.querySelector('#view').textContent.includes('尚未提交任务');
+      })()`);
+      if (!correct) throw Error("任务总览显示与执行数据不一致 " + tool);
+      await screenshot(tool+"-overview");
+    }
+    await overview("model");
     if (!await evalJS("document.querySelector('#workspace-tool').value === 'model' && !document.querySelector('#nav [data-view=operator]')")) {
       throw Error("模型工作台导航混入算子入口");
     }
-    await until(() => evalJS(`!!${modelDoc}.querySelector('#pipeline-list .pipe-step')`));
-    if (await evalJS(`!!${modelDoc}.querySelector('#migration-form,#task-rows,#catalog-search,#deliv-search')`)) throw Error("总览混入其他页面");
-    if (!await evalJS(`(() => {
-      const cards = ${modelDoc}.querySelector('.cards').getBoundingClientRect();
-      const nav = document.querySelector('#nav button:last-child').getBoundingClientRect();
-      return cards.top <= 85 && cards.height <= 125 && nav.bottom <= innerHeight &&
-        document.querySelector('.topbar').getBoundingClientRect().height <= 52 &&
-        !${modelDoc}.querySelector('#overview').getClientRects().length;
-    })()`)) throw Error("桌面首屏工作区密度超出预期");
-    await screenshot("model");
     await evalJS(`document.querySelector('#page-actions button.primary').click(); true`);
     await until(() => evalJS("location.hash === '#model/create' && !!document.querySelector('#view .task-composer')"));
+    async function progressPage() {
+      await until(() => evalJS("location.hash === '#model/tasks' && document.querySelector('#path-page').textContent === '进度看板' && !!document.querySelector('.migration-board') && document.querySelector('#product-views').hidden"));
+    }
     await go("model","tasks");
-    await modelPage("tasks","tasks");
-    await until(() => evalJS(`!!${modelDoc}.querySelector('#task-rows [data-open]')`));
-    if (await evalJS(`!!${modelDoc}.querySelector('#log-deliver,#pipeline-list,#catalog-search,#deliv-search')`)) throw Error("迁移看板混入其他页面");
-    if (mode === "board-acceptance") {
-      await call("Emulation.setDeviceMetricsOverride",{width:1440,height:765,deviceScaleFactor:2,mobile:false});
-      const aligned = await evalJS(`(() => {
-        const sidebar = document.querySelector('#sidebar').getBoundingClientRect();
-        const path = document.querySelector('.topbar').getBoundingClientRect();
-        const filters = ${modelDoc}.querySelector('#tasks > .toolbar').getBoundingClientRect();
-        const card = ${modelDoc}.querySelector('#tasks > .panel').getBoundingClientRect();
-        return sidebar.top === 0 && sidebar.bottom === innerHeight && Math.abs(sidebar.right-path.left)<2 &&
-          filters.bottom <= card.top && !!${modelDoc}.querySelector('.board-card-heading h2');
-      })()`);
-      if (!aligned) throw Error("侧栏边界或筛选区与表格卡片布局异常");
-      await evalJS(`const q=${modelDoc}.getElementById('task-query');q.value='a12ba12b';q.dispatchEvent(new Event('input'));true`);
-      await until(()=>evalJS(`${modelDoc}.querySelectorAll('#task-rows [data-job]').length===1`));
-      await evalJS("q.value='';q.dispatchEvent(new Event('input'));true");
-      const row = `${modelDoc}.querySelector('[data-job="dsh-${"a12b".repeat(8)}"]')`;
-      await until(()=>evalJS(`!!${row}`));
-      const compact = await evalJS(`(() => {
-        const r = ${row}, title = r.querySelector('.board-name'), header = r.closest('table').querySelector('th');
-        const titleLeft = title.getBoundingClientRect().left, labelLeft = header.getBoundingClientRect().left + parseFloat(getComputedStyle(header).paddingLeft);
-        return title.textContent === '未登记模型' && !r.textContent.includes('表格验收长指令') &&
-          r.textContent.includes('执行记录不完整') && r.getBoundingClientRect().height < 72 && Math.abs(titleLeft-labelLeft) < 2;
-      })()`);
-      if (!compact) throw Error("迁移看板长指令、行高或列对齐回归");
-      await screenshot("model-board");
-      await evalJS(`${row}.querySelector('.board-name').click();true`);
-      await until(()=>evalJS("document.querySelector('dialog[open] .event-text')?.textContent === '表格验收长指令。'+'在分配的设备运行验证脚本并记录结果。'.repeat(35)"));
-      await evalJS("document.querySelector('dialog[open]').close();true");
-      await go("model","tasks");
-      await modelPage("tasks","tasks");
-    } else await screenshot("model-board");
-    await evalJS(`${modelDoc}.querySelector('#task-tabs [data-filter=success]').click();true`);
+    await progressPage();
+    if (await evalJS("Boolean(document.querySelector('#view table'))")) throw Error("进度看板混入执行记录表格");
+    await screenshot("model-board");
     await go("model","corpus");
     await modelPage("corpus","corpus");
     await until(() => evalJS(`!!${modelDoc}.querySelector('#catalog-rows tr')`));
@@ -188,7 +164,14 @@ try {
     await evalJS("document.querySelector('.workspace-content').scrollTop=10000");
     await go("model","deliveries");
     await modelPage("deliveries","deliverables");
-    await until(() => evalJS(`!!${modelDoc}.querySelector('#deliv-rows tr')`));
+    await evalJS(`const searchPkg=${modelDoc}.querySelector('#deliv-search');searchPkg.value='fixture/example';searchPkg.dispatchEvent(new Event('input'));true`);
+    await until(() => evalJS(`!!${modelDoc}.querySelector('#deliv-rows a[href^="/control/api/jobs/"]')`));
+    const downloadWorks = await evalJS(`(async () => {
+      const href = ${modelDoc}.querySelector('#deliv-rows a[href^="/control/api/jobs/"]').href;
+      const r = await fetch(href); const header = new Uint8Array((await r.arrayBuffer()).slice(0,2));
+      return r.ok && header[0]===80 && header[1]===75;
+    })()`);
+    if (!downloadWorks) throw Error("模型复现包下载未返回 ZIP");
     await screenshot("deliverables");
     await evalJS("history.back(); true");
     await modelPage("corpus","corpus");
@@ -197,17 +180,24 @@ try {
     await call("Page.reload",{ignoreCache:true});
     await modelPage("deliveries","deliverables");
     await go("model","tasks");
-    await modelPage("tasks","tasks");
-    await evalJS(`${modelDoc}.querySelector('#task-tabs [data-filter=success]').click();true`);
+    await progressPage();
     await go("model","corpus");
     await go("model","tasks");
-    await modelPage("tasks","tasks");
-    if (!await evalJS(`!!${modelDoc}.querySelector('[data-filter=success].active')`)) throw Error("返回迁移看板时筛选状态丢失");
+    await progressPage();
     await go("model","records");
     await until(() => evalJS("document.querySelector('#product-views').hidden && document.querySelector('#path-page').textContent==='执行记录' && !!document.querySelector('#view input[type=search]')"));
+    await screenshot("model-records");
     for (const [route, heading] of [["tests","测试管理"],["cases","案例库"],["stages","阶段看板"]]) {
       await go("operator",route);
       await until(() => evalJS(`${operatorDoc}?.querySelector('main h1')?.textContent.trim()==='${heading}' && document.querySelector('[data-module=model]').hidden`));
+      if (route === "tests") {
+        await until(() => evalJS("!!document.querySelector('#view a[download]')"));
+        const ok = await evalJS("fetch(document.querySelector('#view a[download]').href).then(async r=>r.ok&&(new Uint8Array((await r.arrayBuffer()).slice(0,2))).join(',')==='80,75')");
+        if (!ok) throw Error("算子复现包下载未返回 ZIP");
+      }
+      if (route === "stages") await until(() => evalJS("!!document.querySelector('#view .workbench-summary tbody button')"));
+      if (route === "cases") await until(() => evalJS(`${operatorDoc}.querySelector('main').textContent.includes('暂无案例') || [...${operatorDoc}.querySelectorAll('button')].some(b=>b.textContent.includes('发起调优'))`));
+      await screenshot("operator-"+route);
     }
     await go("operator","stages");
     await until(() => evalJS(`${operatorDoc}?.querySelector('main h1')?.textContent.includes('阶段看板')`));
@@ -244,20 +234,23 @@ try {
         if (!selected) throw Error("双机选卡失败 " + tool);
         await screenshot("create-" + tool);
         await evalJS("document.querySelector('#view .task-composer').requestSubmit();true");
-        await until(() => evalJS("location.hash.endsWith('/records') && !!document.querySelector('#view dialog[open] pre')"));
+        await until(() => evalJS("location.hash.endsWith('/records') && !!document.querySelector('#view dialog[open] .log-scroll')"));
         const correct = await evalJS(`fetch('/control/api/jobs?tool=${tool}').then(r=>r.json()).then(j=>j.some(x=>x.task.startsWith('compose-smoke-${tool}') && x.nodes.length===2 && x.nodes.every(n=>n.cards.length===1)))`);
         if (!correct) throw Error("下发记录与选择不一致");
         await evalJS("document.querySelector('#view dialog[open]').close();true");
       } else await screenshot("create-" + tool);
     }
     await go("operator","overview");
-    await until(() => evalJS(`${operatorDoc}?.querySelector('main h1')?.textContent.trim() === '算子任务'`));
+    await overview("operator");
     if (!await evalJS("document.querySelector('#workspace-tool').value === 'operator' && !document.querySelector('#nav [data-view=model]')")) {
       throw Error("算子工作台导航混入模型入口");
     }
-    await screenshot("operator-list");
-    await evalJS(`${operatorDoc}.querySelector('.operator-filters .btn-primary').click();true`);
-    await until(() => evalJS("location.hash === '#operator/create' && !!document.querySelector('#view .device-list')"));
+    await evalJS("[...document.querySelectorAll('#view button')].find(b=>b.textContent==='历史算子任务').click();true");
+    await until(() => evalJS(`location.hash==='#operator/tasks' && !!${operatorDoc}?.querySelector('.operator-table-card')`));
+    await screenshot("operator-history");
+    await go("operator","records");
+    await until(() => evalJS("!!document.querySelector('#view input[type=search]')"));
+    await screenshot("operator-records");
     await go("usage","overview");
     await until(() => evalJS("document.querySelector('#view')?.textContent.includes('历史任务调用') && document.querySelector('#view')?.textContent.includes('历史交付报告')"));
     await screenshot("usage");
@@ -265,27 +258,31 @@ try {
     await until(() => evalJS("!!document.querySelector('#view .resource-summary')"));
     await go("users","overview");
     await until(() => evalJS("document.querySelector('#view').textContent.includes('创建账号')"));
+    await screenshot("users");
     await chooseWorkspace("model");
-    await modelPage("overview","overview");
+    await overview("model");
     await evalJS("history.back(); true");
     await until(() => evalJS("location.hash === '#users' && document.querySelector('#workspace-tool')?.value === 'operator' && !document.querySelector('#nav [data-view=model]')"));
     await call("Page.reload", {ignoreCache:true});
     await until(() => evalJS("document.querySelector('#view').textContent.includes('创建账号') && document.querySelector('#workspace-tool')?.value === 'operator'"));
     await go("providers","overview");
     await until(() => evalJS("document.querySelector('#path-page').textContent === '模型供应商' && !!document.querySelector('#view [name=url]')"));
+    await screenshot("providers");
     await go("license","overview");
     await until(() => evalJS("document.querySelector('#path-page').textContent === 'License 授权' && !!document.querySelector('#view input[type=file]')"));
+    await screenshot("license");
     if (await evalJS("document.querySelectorAll('iframe').length")) throw Error("页面存在嵌套前端");
     await call("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:false});
     await until(() => evalJS("document.querySelector('#nav-toggle').getBoundingClientRect().height >= 44"));
     await go("model","create");
     await until(() => evalJS("!!document.querySelector('#view .task-composer')"));
     await go("model","tasks");
-    await modelPage("tasks","tasks");
+    await progressPage();
     for (const [route, page] of [["corpus","corpus"],["deliveries","deliverables"],["tasks","tasks"]]) {
       await evalJS("document.querySelector('#nav-toggle').click();true");
       await go("model",route);
-      await modelPage(route,page);
+      if (route === "tasks") await progressPage();
+      else await modelPage(route,page);
       if (!await evalJS("document.documentElement.scrollWidth<=innerWidth && document.querySelector('.workspace-content').scrollWidth <= document.querySelector('.workspace-content').clientWidth+1")) throw Error("小屏页面溢出 " + route);
     }
     await screenshot("narrow");
@@ -296,6 +293,18 @@ try {
       await call("Emulation.setDeviceMetricsOverride",{width,height:850,deviceScaleFactor:1,mobile:false});
       if (!await evalJS("document.documentElement.scrollWidth <= window.innerWidth")) throw Error("页面横向溢出 " + width);
     }
+    await evalJS(`window.realFetch = window.fetch; window.fetch = (url,...args) =>
+      String(url).startsWith('/control/api/workbench?') ? Promise.resolve(Response.json({counts:{},packages:[],recent:[]})) :
+      window.realFetch(url,...args);true`);
+    await go("model","overview");
+    await until(() => evalJS("document.querySelector('#view').textContent.includes('还没有提交过此模块')"));
+    await screenshot("empty-overview");
+    await evalJS(`window.fetch = (url,...args) => String(url).startsWith('/control/api/workbench?') ?
+      Promise.resolve(Response.json({detail:'隔离验收错误'},{status:503})) : window.realFetch(url,...args);true`);
+    await go("operator","overview");
+    await until(() => evalJS("document.querySelector('#view .status.error')?.textContent.includes('任务数据加载失败')"));
+    await screenshot("overview-error");
+    await evalJS("window.fetch=window.realFetch;true");
     await evalJS("document.querySelector('#logout').click(); true");
     await until(() => evalJS("document.querySelector('#login')?.hidden === false"));
     console.log(mode === "legacy-setup" ? "CHROMIUM_LEGACY_PASSWORD_REPLACED_AND_WORKSPACES_OK" :

@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import environments, reproduction, store, usage
+from . import environments, job_failure, migration_progress, reproduction, store, usage
 from .remote import ContainerStartError, Remote, RemoteError
 
 WORK = Path("/work")
@@ -26,13 +26,54 @@ CANCEL = threading.Event()
 
 
 class Log:
-    def __init__(self):
+    def __init__(self, track_progress=False):
         self.lock = threading.Lock()
+        self.progress_lock = threading.Lock()
+        self.current_phase = None
+        self.agent_error = None
+        self.agent_report = None
+        self.agent_final = None
+        self.progress = {"key": None, "route": None, "events": []} if track_progress else None
 
-    def write(self, value):
+
+    def write(self, value, milestone=False):
         with self.lock, (OUTPUT / "log").open("ab") as file:
-            if file.tell() < MAX_LOG:
-                file.write(value.encode("utf-8", errors="replace")[:MAX_LOG - file.tell()])
+            stamp = time.time_ns() // 1_000_000
+            payload = "".join(f"@{stamp} {line}\n" for line in value.rstrip("\n").split("\n"))
+            encoded = payload.encode("utf-8", errors="replace")
+            remaining = MAX_LOG - file.tell()
+            if milestone or len(encoded) <= remaining:
+                file.write(encoded)
+            elif remaining > 0:
+                prefix = f"@{stamp} 执行输出达到日志上限，后续仅保留阶段事件\n".encode()
+                if len(prefix) < remaining:
+                    file.write(encoded[:remaining - len(prefix) - 1] + b"\n")
+                file.write(prefix)
+
+    def track_route(self, route=None, key=None):
+        if self.progress is not None:
+            with self.progress_lock:
+                if route is not None:
+                    self.progress["route"] = route
+                if key is not None:
+                    self.progress["key"] = key
+                store.atomic_json(OUTPUT / "progress.json", self.progress)
+
+    def event(self, kind, message):
+        self.write(store.encode({"type":kind,"message":message}), milestone=True)
+
+    def phase(self, phase, message):
+        self.current_phase = phase
+        if self.progress is not None:
+            with self.progress_lock:
+                events = self.progress["events"]
+                if not events or events[-1][0] != phase:
+                    events.append([phase, message, time.time()])
+                else:
+                    events[-1][1] = message
+                self.progress["events"] = events[-160:]
+                store.atomic_json(OUTPUT / "progress.json", self.progress)
+        self.write(store.encode({"type": "toolchain_stage", "phase": phase, "message": message}), milestone=True)
 
 
 class Broker(socketserver.ThreadingUnixStreamServer):
@@ -131,6 +172,7 @@ class Job:
         self.marker_lock = threading.Lock()
         self.touched = set()
         self.environments = {}
+        self.node_errors = {}
         self.remotes = [
             Remote(node, config["id"], rank, len(config["nodes"]), config["remote_root"])
             for rank, node in enumerate(config["nodes"])
@@ -149,6 +191,7 @@ class Job:
             self.announce(remote, "SSH 已连接，机器标识匹配\n" + remote.check())
             return True
         except (OSError, ValueError, RemoteError) as exc:
+            self.node_errors[remote.rank] = job_failure.diagnostic(exc)
             self.announce(remote, str(exc))
             return False
 
@@ -181,10 +224,16 @@ class Job:
     def prepare(self, remote):
         if CANCEL.is_set() or time.time() >= self.config["deadline"]:
             return False
-        with self.marker_lock:
-            self.touched.add(remote.rank)
-            store.atomic_json(OUTPUT / "touched.json", sorted(self.touched))
         try:
+            if not remote.uses_metax:
+                busy = remote.ascend_busy_cards()
+                if busy:
+                    self.node_errors[remote.rank] = f"目标机物理卡 {busy} 已有运行进程"
+                    self.announce(remote, self.node_errors[remote.rank])
+                    return False
+            with self.marker_lock:
+                self.touched.add(remote.rank)
+                store.atomic_json(OUTPUT / "touched.json", sorted(self.touched))
             recipe = self.config.get("recipe") or {}
             subject = self.config.get("subject", "")
             if self.config["tool"] == "model" and re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", subject):
@@ -193,6 +242,7 @@ class Job:
                     remote.node["runtime"]["source"] = source
             images = environments.choices(remote, self.config["task"], self.config["tool"],
                                           self.config.get("image_catalog", {}), preferred_image=recipe.get("image"))
+            last_error = ""
             for info in images:
                 if CANCEL.is_set() or time.time() >= self.config["deadline"]:
                     return False
@@ -206,15 +256,20 @@ class Job:
                             and info["image"] != recipe.get("image")):
                         self.check_ascend_runtime(remote)
                 except ContainerStartError as exc:
+                    last_error = job_failure.diagnostic(exc)
+                    self.node_errors[remote.rank] = last_error
                     self.announce(remote, str(exc))
+                    if job_failure.BUSY.search(str(exc)):
+                        return False
                     if not remote.cleanup():
-                        raise RemoteError("镜像切换前无法确认远程容器已释放") from exc
+                        return False
                     continue
                 self.environments[remote.rank] = info
                 self.announce(remote, f"已分配卡 {remote.node['cards']}，工作目录 {remote.workspace}")
                 return True
-            raise RemoteError("所有可用的本地及预配置镜像均未能启动任务")
+            raise RemoteError("所有可用镜像准备失败" + (" · " + last_error if last_error else ""))
         except (OSError, ValueError, RemoteError) as exc:
+            self.node_errors[remote.rank] = job_failure.diagnostic(exc)
             self.announce(remote, str(exc))
             return False
 
@@ -229,10 +284,27 @@ class Job:
         except RemoteError as exc:
             raise ContainerStartError("镜像昇腾运行时自检失败：" + str(exc)) from exc
         if rc:
+            if job_failure.BUSY.search(output):
+                raise ContainerStartError("昇腾设备被多个容器占用（Resource_Busy EL0020）")
             raise ContainerStartError("镜像昇腾运行时自检失败：\n" + output[-1200:])
         self.announce(remote, "昇腾运行时自检通过")
 
     def dispatch(self, node, command):
+        if node == "report":
+            reason = job_failure.concise(command)
+            if not reason or CANCEL.is_set() or time.time() >= self.config["deadline"]:
+                raise ValueError("请在任务有效时间内提交失败原因")
+            self.log.agent_report = reason
+            self.log.event("toolchain_agent_report", reason)
+            return {"ok": True}
+        if node == "progress":
+            if self.config["tool"] != "model" or CANCEL.is_set() or time.time() >= self.config["deadline"]:
+                raise ValueError("当前任务不可报告迁移阶段")
+            phase, _, note = command.partition(" ")
+            if phase not in migration_progress.AGENT_PHASES or not 0 < len(note.strip()) <= 200:
+                raise ValueError("阶段须为 profile/probe/triage/validate/delivery，并提供简短说明")
+            self.log.phase(phase, "Agent：" + " ".join(note.split()))
+            return {"ok": True, "stage": phase}
         if node == "list":
             return {"ok": True, "nodes": [{"rank": r.rank, "name": r.node["name"],
                                            "host": r.node["target"]["host"], "cards": r.node["cards"],
@@ -267,33 +339,48 @@ class Job:
                 self.announce(remote, "远程容器已清理" if ok else "远程容器清理待确认")
                 return ok
             except Exception as exc:
-                self.announce(remote, f"清理失败 ({type(exc).__name__})")
-                return False
+                self.announce(remote, f"清理失败 ({type(exc).__name__})，通过新 SSH 连接重试")
+                try:
+                    remote.connect()
+                    ok = remote.cleanup()
+                    self.announce(remote, "重新连接后已确认清理" if ok else "重新连接后仍无法确认清理")
+                    return ok
+                except Exception as retry:
+                    self.announce(remote, f"清理仍失败：{job_failure.diagnostic(retry)}")
+                    return False
 
         return all(self.parallel([r for r in self.remotes if r.rank in ranks], cleanup_remote))
 
     def run(self):
         if self.config["kind"] == "cleanup":
+            self.log.phase("cleanup", "补做远程资源清理")
             ranks = json.loads((OUTPUT / "touched.json").read_text())
             return ("failed", "已补做远端清理") if self.cleanup(ranks) else ("cleanup-required", "部分节点仍待清理")
+        self.log.phase("connect", "开始连接并校验目标节点")
         if not all(self.parallel(self.remotes, self.connect)):
-            return "failed", "至少一台机器 SSH 校验失败，未启动任务"
+            return "failed", "SSH 校验失败 · " + "；".join(self.node_errors.values())
         if self.config["kind"] == "probe":
             return "succeeded", "全部 SSH 链路和机器标识已验证"
+        self.log.phase("prepare", "检查运行环境并启动任务容器")
         if not all(self.parallel(self.remotes, self.prepare)):
-            return "failed", "至少一台机器无法启动指定卡的容器"
+            return "failed", ("算力环境准备失败 · " + "；".join(self.node_errors.values())).rstrip(" ·")
         if CANCEL.is_set():
             return "cancelled", "任务已取消"
         environments_used = [self.environments[i] for i in range(len(self.remotes))]
+        if self.config["tool"] == "model" and self.log.progress is not None:
+            self.log.track_route(key=migration_progress.environment_key(self.config, environments_used))
         recipe = self.config.get("recipe")
         if recipe and (recipe.get("source") == "historical"
                        or reproduction.matches_environments(recipe.get("environments"), environments_used)):
             try:
                 if recipe.get("image") and any(info["image"] != recipe["image"] for info in environments_used):
                     raise ValueError("目标机缺少旧交付包已验证的镜像")
+                self.log.track_route(route="replay")
+                self.log.phase("replay", "执行历史复现脚本")
                 for remote in self.remotes:
                     self.announce(remote, reproduction.replay(remote, recipe, self.config["deadline"], CANCEL))
                 if recipe.get("task", self.config["task"]) == self.config["task"]:
+                    self.log.phase("archive", "复现通过，保存交付记录")
                     reproduction.save(OUTPUT, recipe | {"key": self.config["recipe_key"], "source": "verified",
                                                         "task": self.config["task"], "environments": environments_used})
                     return "succeeded", "复现脚本在已分配资源上验证通过"
@@ -306,6 +393,8 @@ class Job:
             self.log.write(self.config["replay_error"] + "，转入 Agent 适配\n")
         if self.config.get("subject"):
             self.log.write("启动 Agent 工作流，要求提交可独立复验的脚本包\n")
+        self.log.track_route(route="agent")
+        self.log.phase("agent", "Agent 介入，开始执行本次任务")
         with Broker(str(WORK / "compute.sock"), Compute) as broker, ThreadingHTTPServer(
             ("127.0.0.1", 0), ProviderProxy
         ) as proxy:
@@ -317,53 +406,102 @@ class Job:
             for server in (broker, proxy):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                code = run_agent(self.config, proxy.server_port, self.log)
+                return self.finish_agent(proxy.server_port, environments_used)
             finally:
                 broker.shutdown()
                 proxy.shutdown()
-        if CANCEL.is_set():
-            return "cancelled", "任务已取消"
-        if code != 0:
-            return "failed", f"dsh 退出码 {code}"
+
+    def finish_agent(self, port, environments_used):
+        recovery = ""
+        for attempt in range(2):
+            self.log.agent_error = None
+            self.log.agent_final = None
+            code = run_agent(self.config, port, self.log, recovery=recovery)
+            if CANCEL.is_set():
+                return "cancelled", "任务已取消"
+            if code == 124:
+                return "failed", "Agent 超过任务时限（退出码 124）"
+            failure = self.log.agent_error
+            if code:
+                status, reason = "failed", f"dsh 退出码 {code} · {failure or self.log.agent_report or '进程退出时未报告具体原因'}"
+            else:
+                status, reason = self.verify_agent(environments_used)
+            if status in ("succeeded", "cancelled", "cleanup-required"):
+                return status, reason
+            if not self.log.agent_report and self.log.agent_final:
+                self.log.event("toolchain_agent_report", self.log.agent_final)
+            self.log.event("toolchain_failure", reason)
+            if (attempt or time.time() + 90 >= self.config["deadline"]
+                    or failure and ("ENOSPC" in failure or "Resource_Busy" in failure)):
+                return status, reason
+            if self.log.current_phase == "verify":
+                if not self.restore_workspaces():
+                    return "cleanup-required", reason + " · 无法确认复验容器释放或恢复任务环境"
+            self.log.phase("agent", "Agent 修复后重试一次，继续使用原工作区和已分配算力")
+            recovery = reason
+        raise RuntimeError("未能取得 Agent 执行结果")
+
+    def restore_workspaces(self):
+        for remote in self.remotes:
+            if not self.cleanup([remote.rank]):
+                return False
+            remote.workspace = f"{remote.root}/{remote.name}"
+            try:
+                remote.prepare(max(30, int(self.config["deadline"] - time.time() + 30)))
+            except (RemoteError, OSError) as exc:
+                self.log.event("toolchain_failure", "重建任务环境失败 · " + job_failure.diagnostic(exc))
+                return False
+        return True
+
+    def verify_agent(self, environments_used):
         if len(self.performed) != len(self.remotes):
-            return "incomplete", "dsh 已结束，部分选中节点没有成功的远程命令记录"
-        if self.config.get("recipe_key"):
+            return "incomplete", "部分选中节点没有成功的远程命令记录"
+        if not self.config.get("recipe_key"):
+            return "succeeded", "dsh 已结束，全部选中节点有成功的远程命令记录"
+        try:
             files = reproduction.collect(agent_home(self.config) / "delivery")
-            if not files:
-                return "incomplete", "Agent 尚未生成可独立运行的 reproduce.sh"
-            recipe = {"key": self.config["recipe_key"], "subject": self.config["subject"], "source": "verified",
-                      "environments": environments_used, "task": self.config["task"], "files": files, "job_id": self.config["id"]}
+        except (ValueError, OSError) as exc:
+            return "incomplete", "交付包校验失败 · " + job_failure.diagnostic(exc)
+        if not files:
+            return "incomplete", "Agent 尚未生成可独立运行的 delivery/reproduce.sh"
+        recipe = {"key": self.config["recipe_key"], "subject": self.config["subject"], "source": "verified",
+                  "environments": environments_used, "task": self.config["task"], "files": files, "job_id": self.config["id"]}
+        self.log.phase("verify", "使用新容器独立复验 Agent 产物")
+        try:
             for remote in self.remotes:
                 if CANCEL.is_set() or time.time() >= self.config["deadline"]:
                     return "cancelled", "复验前任务已取消或到期"
                 if not remote.cleanup():
                     return "cleanup-required", "无法确认原容器已释放"
-                remote.workspace += "-verification"
+                remote.workspace = f"{remote.root}/{remote.name}-verification"
                 remote.prepare(max(30, int(self.config["deadline"] - time.time() + 30)))
                 self.announce(remote, reproduction.replay(remote, recipe, self.config["deadline"], CANCEL))
-            reproduction.save(OUTPUT, recipe)
-            return "succeeded", "复验通过，已归档可下载的复现包"
-        return "succeeded", "dsh 已结束，全部选中节点有成功的远程命令记录"
+        except (RemoteError, ValueError, OSError) as exc:
+            return "failed", "独立复验未通过 · " + job_failure.diagnostic(exc)
+        self.log.phase("archive", "复验通过，生成可下载的复现包")
+        reproduction.save(OUTPUT, recipe)
+        return "succeeded", "复验通过，已归档可下载的复现包"
 
 
 def agent_home(config):
     return WORK / "workspaces/operator" if config["tool"] == "operator" else WORK / "agent"
 
 
-def run_agent(config, port, log):
+def run_agent(config, port, log, recovery=""):
     provider = config["provider"]
     patch = WORK / "provider.json"
-    patch.write_text(store.encode([
-        {"id": "llm-pi-ai", "config": {"providers": {"toolchain": {
-            "displayName": provider["name"], "baseURL": f"http://127.0.0.1:{port}",
-            "apiKeyEnv": "TOOLCHAIN_PROXY_TOKEN", "api": provider["protocol"],
-            **({"compat": {"thinkingFormat": "deepseek"}} if
-               provider["protocol"] == "openai-completions" and "deepseek" in provider["model"].lower() else {}),
-            "models": [{"id": provider["model"], "name": provider["model"], "contextWindow": 131072}],
-        }}}},
-        {"id": "agent-default-model", "config": {"provider": "toolchain", "model": provider["model"]}},
-    ]))
-    patch.chmod(0o444)
+    if not recovery:
+        patch.write_text(store.encode([
+            {"id": "llm-pi-ai", "config": {"providers": {"toolchain": {
+                "displayName": provider["name"], "baseURL": f"http://127.0.0.1:{port}",
+                "apiKeyEnv": "TOOLCHAIN_PROXY_TOKEN", "api": provider["protocol"],
+                **({"compat": {"thinkingFormat": "deepseek"}} if
+                   provider["protocol"] == "openai-completions" and "deepseek" in provider["model"].lower() else {}),
+                "models": [{"id": provider["model"], "name": provider["model"], "contextWindow": 131072}],
+            }}}},
+            {"id": "agent-default-model", "config": {"provider": "toolchain", "model": provider["model"]}},
+        ]))
+        patch.chmod(0o444)
     role = ("模型迁移和适配，做最小可复现的加载或推理验证" if config["tool"] == "model"
             else "算子开发和调优，建立正确性校验和可复现的对照")
     prompt = f"""你在算力调优工具链中执行{role}。用 compute list 查看选中节点。
@@ -371,6 +509,9 @@ def run_agent(config, port, log):
 容器工作目录为 /workspace，管理员配置的源数据可能只读挂载在 /input。
 只使用分配的资源。先查看环境，根据用户授权执行，报告具体命令、退出码和证据。
 未执行或证据不足的项目标记为未验证。成功记录须来自真实输出。
+工具失败后先核对证据，再试一个有明确依据的修法。后台工作流须在本轮等到终态并检查结果；
+启动了后台流程不代表完成。确实无法完成时，用本地命令 compute report '失败阶段、直接证据、已尝试修法、仍需什么'
+回报真实原因和恢复条件，然后再结束。不要提交假复现包或忽略退出码。
 
 用户任务：
 {config['task']}
@@ -382,27 +523,52 @@ def run_agent(config, port, log):
         if config.get("replay_error"):
             prompt += "\n先诊断历史复现失败的证据：" + config["replay_error"]
         prompt += "\n在本地工作目录 delivery/ 写出自包含的 reproduce.sh、依赖脚本和操作说明，使用 chmod 755 delivery 和 chmod 644 delivery/* 以供独立复核。平台会在每个分配的远程容器新目录内独立执行 bash reproduce.sh，成功才归档。使用真实测试与明确断言。"
+    if config["tool"] == "model":
+        dot = home / ".dsh"
+        dot.mkdir(exist_ok=True)
+        os.chown(dot, UID, UID)
+        skills = Path("/opt/toolchain/model-skills")
+        entry = skills / "migration-host/SKILL.md"
+        if not entry.is_file():
+            raise ValueError("任务镜像缺少 migration-host Skill")
+        if not recovery:
+            (dot / "skills").symlink_to(skills, target_is_directory=True)
+        log.write("已挂载模型迁移 Skill（入口 migration-host）")
+        prompt += """
+模型迁移的编排入口为 migration-host。第一步必须用读取工具打开 .dsh/skills/migration-host/SKILL.md，
+随后进入对应阶段时读取它引用的 Skill 和模板。附件中的 task-loop 目录只建在本任务工作区。
+工具链的资源约束优先：远端命令只用 compute 已分配的节点和卡，不直接 SSH、不操作其他任务的设备、不修改宿主机。
+交付模板中的自动选卡改用已分配设备，平台负责启动已选镜像、独立复验和归档，保留平台要求的 delivery/reproduce.sh。
+每进入或回退一个阶段，用本地命令 compute progress '阶段 简述当前可核对的事实或正在做的事' 上报一次。
+阶段依次对应 profile（画像）、probe（探路）、triage（分类与修复）、validate（验证）、delivery（制作交付物）。
+按实际执行上报，失败可以退回，跳过项写清原因，不伪造通过。平台根据实测独立复验结果标记任务完成。
+
+以下是本任务的迁移编排 Skill 原文：
+""" + entry.read_text(encoding="utf-8")
     skill_root = Path("/workflow")
     if config["tool"] == "operator" and config.get("subject") and not skill_root.is_dir():
         raise ValueError("本实例尚未安装算子工作流资源，请部署原算子 Skill 包")
     if config["tool"] == "operator" and skill_root.is_dir():
-        dot = home / ".dsh"
-        dot.mkdir(exist_ok=True)
-        (dot / "skills").symlink_to(skill_root / ".dsh/skills", target_is_directory=True)
-        shutil.copytree(skill_root / ".dsh/agents", dot / "agents")
-        (dot / "agents").chmod(0o755)
-        runtime_dir = WORK / "backend/.runtime"
-        runtime_dir.mkdir(parents=True)
-        runtime_dir.parent.chmod(0o755)
-        runtime_dir.chmod(0o755)
-        (runtime_dir / "dsh-llm.patch.yml").symlink_to(patch)
-        os.chown(dot, UID, UID)
-        (home / "AGENTS.md").symlink_to(skill_root / "AGENTS.md")
-        (home / ".cannbot").mkdir()
-        (home / ".cannbot" / "dependencies").symlink_to(skill_root / ".cannbot/dependencies", target_is_directory=True)
-        os.chown(home / ".cannbot", UID, UID)
-        prompt += "\n读取项目 AGENTS.md，并按 ops-direct-invoke 和 workflow-orchestrator Skill 的原步骤执行。计算必须通过 compute 在分配的设备执行。"
-    if config.get("recipe"):
+        if not recovery:
+            dot = home / ".dsh"
+            dot.mkdir(exist_ok=True)
+            (dot / "skills").symlink_to(skill_root / ".dsh/skills", target_is_directory=True)
+            shutil.copytree(skill_root / ".dsh/agents", dot / "agents")
+            (dot / "agents").chmod(0o755)
+            runtime_dir = WORK / "backend/.runtime"
+            runtime_dir.mkdir(parents=True)
+            runtime_dir.parent.chmod(0o755)
+            runtime_dir.chmod(0o755)
+            (runtime_dir / "dsh-llm.patch.yml").symlink_to(patch)
+            os.chown(dot, UID, UID)
+            (home / "AGENTS.md").symlink_to(skill_root / "AGENTS.md")
+            (home / ".cannbot").mkdir()
+            (home / ".cannbot" / "dependencies").symlink_to(skill_root / ".cannbot/dependencies", target_is_directory=True)
+            os.chown(home / ".cannbot", UID, UID)
+        prompt += ("\n读取 AGENTS.md 和 .dsh/skills/ops-direct-invoke/SKILL.md。"
+                   "workflow-orchestrator 禁止通过 skill 工具自动调用；如需编排，直接读取 "
+                   ".dsh/skills/workflow-orchestrator/SKILL.md 并按其约定同步执行。计算只使用 compute。")
+    if config.get("recipe") and not recovery:
         previous = home / "previous-delivery"
         previous.mkdir()
         import base64
@@ -418,6 +584,9 @@ def run_agent(config, port, log):
                 directory.chmod(0o555)
         previous.chmod(0o555)
         prompt += "\n可以从 previous-delivery/ 检查并修复已记录的复现入口。"
+    if recovery:
+        prompt += "\n这是同一任务的一次修复尝试。已保留工作区。上一次失败：" + recovery
+        prompt += "\n检查现有任务证据和交付文件，针对该原因修复后重新验证。"
     home.chmod(0o711)
     os.chown(home, UID, UID)
     env = {
@@ -431,19 +600,49 @@ def run_agent(config, port, log):
     prompt_path = WORK / "prompt.txt"
     prompt_path.write_text(prompt)
     prompt_path.chmod(0o600)
+    def write_output(raw):
+        text = raw.decode("utf-8", errors="replace")
+        for line in text.split("\n"):
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "error" and event.get("message"):
+                log.agent_error = job_failure.diagnostic(event["message"])
+            elif event.get("type") == "final" and event.get("text"):
+                log.agent_final = job_failure.concise(event["text"])
+        log.write(text)
+
     with prompt_path.open("rb") as task_input, subprocess.Popen(
         command, cwd=home, env=env, start_new_session=True, user=UID, group=UID, extra_groups=[],
         stdin=task_input, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as proc:
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
+            pending = b""
             while not CANCEL.is_set() and time.time() < config["deadline"]:
                 if not selector.select(0.25):
                     continue
                 raw = os.read(proc.stdout.fileno(), 16384)
                 if not raw:
-                    return proc.wait(timeout=5)
-                log.write(raw.decode("utf-8", errors="replace"))
+                    if pending:
+                        write_output(pending)
+                    code = proc.wait(timeout=5)
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    return code
+                *lines, pending = (pending + raw).split(b"\n")
+                if lines:
+                    write_output(b"\n".join(lines + [b""]))
+                if len(pending) >= MAX_LOG:
+                    write_output(pending)
+                    pending = b""
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
@@ -455,7 +654,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: CANCEL.set())
     config = json.loads(Path("/job/input.json").read_text())
-    log = Log()
+    log = Log(track_progress=config["kind"] == "run")
     if config["kind"] == "run":
         log.ledger = usage.Ledger(OUTPUT / "usage.json")
     job = Job(config, log)
@@ -463,13 +662,33 @@ def main():
     try:
         status, message = job.run()
     except Exception as exc:
-        log.write(f"执行异常 ({type(exc).__name__}): {exc}\n")
-    finally:
-        if config["kind"] == "run" and not job.cleanup(job.touched):
-            status, message = "cleanup-required", "远端清理未确认，卡保持预留"
-        for remote in job.remotes:
-            remote.close()
-    store.atomic_json(OUTPUT / "result.json", {"status": status, "message": message})
+        message = f"执行异常 ({type(exc).__name__}) · {job_failure.diagnostic(exc)}"
+    failure_phase = log.current_phase
+    execution_status = status
+    failure = message if status in ("failed", "incomplete", "cleanup-required") and config["kind"] != "cleanup" else None
+    cleanup = None
+    if failure:
+        log.event("toolchain_failure", failure)
+
+    if config["kind"] == "run" and job.touched:
+        log.phase("cleanup", "释放任务容器及远程资源")
+        if not job.cleanup(job.touched):
+            status, cleanup = "cleanup-required", "远端清理未确认，卡保持预留"
+            message += " · " + cleanup
+        else:
+            cleanup = "远端清理完成"
+            if status == "cleanup-required":
+                status = execution_status = "failed"
+    for remote in job.remotes:
+        remote.close()
+    finished = time.time()
+    if log.progress is not None:
+        with log.progress_lock:
+            log.progress["finished"] = finished
+            store.atomic_json(OUTPUT / "progress.json", log.progress)
+    store.atomic_json(OUTPUT / "result.json", {"status": status, "message": message, "finished_at": int(finished * 1000),
+        "execution_status": execution_status, "failure": failure, "failure_phase": failure_phase if failure else None,
+        "agent_report": log.agent_report or (log.agent_final if failure else None), "cleanup": cleanup})
 
 
 if __name__ == "__main__":

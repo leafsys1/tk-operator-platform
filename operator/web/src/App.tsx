@@ -766,12 +766,12 @@ export default function App({ section, navigation }: { section?: string; navigat
                           >
                             {t.is_draft ? "继续编辑" : "打开"}
                           </button>
-                          <button
+                          {!managed && <button
                             className="btn btn-sm btn-danger whitespace-nowrap"
                             onClick={() => setDeleteTaskTarget(t.id)}
                           >
                             删除
-                          </button>
+                          </button>}
                         </div>
                       </td>
                     </tr>
@@ -797,7 +797,7 @@ export default function App({ section, navigation }: { section?: string; navigat
         {view === "tests" && <TestPanel tasks={tasks} initialTaskId={testsTaskId} />}
 
         {/* ========== 阶段看板（P3 读侧） ========== */}
-        {view === "stages" && <StagePanel onOpenTask={openTask} onOpenDraft={openDraft} />}
+        {view === "stages" && <StagePanel onOpenTask={openTask} onOpenDraft={openDraft} readOnly={managed} />}
 
         {/* ========== API 管理（P4 配置态） ========== */}
         {view === "api" && <ApiPanel />}

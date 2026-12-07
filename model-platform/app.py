@@ -2393,7 +2393,15 @@ class H(BaseHTTPRequestHandler):
                 return self._json({"error": "尚未跑过验收"}, 404)
             return self._json(json.load(open(fp, encoding="utf-8")))
         if u.path == "/api/corpus":
-            cs = load_corpus_status()
+            try:
+                with open(os.path.join(ROOT, "_manifest", "corpus_status.json"), encoding="utf-8") as manifest:
+                    cs = json.load(manifest)
+                if not isinstance(cs, dict) or not isinstance(cs.get("items"), list):
+                    return self._json({"error": "语料清单格式有误"}, 503)
+            except FileNotFoundError:
+                cs = {"total": 0, "items": []}
+            except (OSError, ValueError):
+                return self._json({"error": "语料清单无法读取"}, 503)
             only = (q.get("status") or [""])[0]
             cat = (q.get("category") or [""])[0]
             items = cs.get("items", [])

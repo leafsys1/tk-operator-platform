@@ -157,6 +157,18 @@ class Remote:
         # devices visible to the process, so the host indices are metadata only.
         return args + ["--env", "TOOLCHAIN_METAX_HOST_DEVICES=" + ",".join(map(str, cards))]
 
+    def ascend_busy_cards(self):
+        rc, output = self.command(["npu-smi", "info"], timeout=12)
+        if rc or "Process id" not in output or "Process name" not in output:
+            return []
+        cards = set()
+        process_table = output.split("Process name", 1)[1]
+        for line in process_table.splitlines():
+            match = re.match(r"^\|\s*(\d+)\s+\d+\s+(?:\|\s*)?\d+\s+(?:\|\s*)?[^|\s]+", line)
+            if match:
+                cards.add(int(match[1]))
+        return sorted(cards.intersection(self.node["cards"]))
+
     def prepare(self, ttl):
         cards = self.node["cards"]
         runtime = self.node["runtime"]
